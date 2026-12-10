@@ -22,7 +22,9 @@
  *     each with what a group did in it (Home's wheel, useWheelTurn);
  *   - Browse templates: a kind of group picks its photograph and its row of
  *     templates, and a search looks through all of them;
- *   - Communities on Homeroom: eight example communities;
+ *   - Communities on Homeroom: the first six of the platform's featured
+ *     communities (Admin > Featured apps), each with its own picture, words,
+ *     members and changes live this week, from the public directory;
  *   - "A new way to run your community." and the green band, Before and Now;
  *   - How it works: A WALK THROUGH A COMMUNITY (HubDemo below), which plays
  *     four scenes in a window of the app: the hub, a change put to the
@@ -32,15 +34,18 @@
  *     approval rules to pick from;
  *   - Bring your group: one sentence about what the group needs.
  *
- * EVERY GROUP, PERSON AND NUMBER ON IT IS MADE UP (the design's own note):
- * the communities, the wheel's groups, the supper club in the walk-through.
+ * EVERY GROUP, PERSON AND NUMBER ON IT IS MADE UP (the design's own note),
+ * BUT THE COMMUNITIES: the wheel's groups and the supper club in the
+ * walk-through are made up; Communities on Homeroom are real (above).
  * Templates tagged On Homeroom are kinds of app that run on Homeroom today;
  * the rest are ideas. Its people's handles are constants here, never an
  * account's.
  *
- * ONE WAY IN: every Start, Use template, Ask to join and Use as template
+ * ONE WAY IN: every Start, Use template and Use as template
  * opens the landing's own start sheet (`onStart`, noted as 'groups'), and
- * says "Join the waitlist" while new accounts wait, as the bar's does.
+ * says "Join the waitlist" while new accounts wait, as the bar's does. A
+ * featured community's Ask to join is a link to its own page, where its
+ * Join is (./guest-project-page.tsx).
  *
  * Its colours are app.css's: H's --gh-* tokens for the frame and the hero,
  * and "THE PAGE ABOUT PRIVATE COMMUNITIES, VERSION H" (`.gc-*`, the small
@@ -71,7 +76,6 @@ import {
   HashIcon,
   HomeIcon,
   HomeroomBotIcon,
-  LockIcon,
   PlusIcon,
   SearchIcon,
   SendIcon,
@@ -89,7 +93,8 @@ import { noteSignUpFrom } from '../auth/sign-up-from';
 import { CHANGELOG_PATH } from '../auth/story';
 import { HomeFooter } from '../home/home-footer';
 import { Face, TemplatePicture, type PictureKind } from './community-pictures';
-import type { GuestApp } from './guest-data';
+import { featuredApps, projectPath, type GuestApp } from './guest-data';
+import { GuestIcon } from './guest-discover';
 import { MotionToggle } from './guest-demo';
 import { GuestFooterActions, GuestMenu, scrollToPart, useWheelTurn, type MenuAccount, type WheelShape } from './guest-home';
 
@@ -488,17 +493,8 @@ const WHEEL: { tpl: string; group: string; count: number; face: Parameters<typeo
   { tpl: 'studyTimer', group: 'chem', count: 24, face: 'm4', note: 'chem' },
 ];
 
-/** The example communities: a name (`names.*`), a photograph and where it is cropped, members, and changes live this week. */
-const COMMUNITIES: { name: string; photo: string; at: string; members: number; live: number }[] = [
-  { name: 'supper', photo: 'friends', at: '50% 35%', members: 12, live: 2 },
-  { name: 'run', photo: 'club', at: '50% 60%', members: 18, live: 3 },
-  { name: 'bakers', photo: 'doorstep', at: '45% 60%', members: 26, live: 1 },
-  { name: 'room', photo: 'school', at: '30% 50%', members: 24, live: 4 },
-  { name: 'studio', photo: 'studio', at: '50% 55%', members: 9, live: 1 },
-  { name: 'readers', photo: 'school', at: '85% 75%', members: 31, live: 5 },
-  { name: 'lisbon', photo: 'street', at: '50% 40%', members: 6, live: 2 },
-  { name: 'millbrook', photo: 'street', at: '70% 80%', members: 64, live: 6 },
-];
+/** How many featured communities the page shows: the admin's Featured list, in its order (guest-data featuredApps). */
+export const COMMUNITIES_MAX = 6;
 
 /** The four presets a community picks from (services/governance-rules.js), in the Who decides dialog's order; a new community starts on the first. */
 export const RULES = ['you_or_the_group', 'two_yeses', 'open_floor', 'group_vote'] as const;
@@ -607,6 +603,8 @@ export function GuestCommunities({ waitlist, onStart, apps = null, month = null,
   const name = (key: string) => t(`auth:guest.groups.tpl.${key}.name` as 'auth:guest.groups.tpl.trip.name');
   const body = (key: string) => t(`auth:guest.groups.tpl.${key}.body` as 'auth:guest.groups.tpl.trip.body');
 
+  // The featured communities, as Home's wheel takes them (guest-home wheelApps).
+  const communities = featuredApps(apps || []).slice(0, COMMUNITIES_MAX);
   const shown = words
     ? ALL_TEMPLATES.filter((x) => `${name(x.key)} ${body(x.key)}`.toLowerCase().includes(words))
     : TEMPLATES[kind];
@@ -706,23 +704,34 @@ export function GuestCommunities({ waitlist, onStart, apps = null, month = null,
               </div>
             </section>
 
-            {/* COMMUNITIES ON HOMEROOM: the examples. */}
+            {/* COMMUNITIES ON HOMEROOM: the platform's featured ones, while the directory has any. */}
+            {communities.length ? (
             <section className="gc-sec" data-guest-groups-communities="" aria-labelledby="gc-comms-title">
               <div className="gc-sec-head"><h2 id="gc-comms-title" className="gc-h2">{t('auth:guest.groups.comms.heading')}</h2></div>
               <ul className="gc-comms">
-                {COMMUNITIES.map((c) => (
-                  <li key={c.name} className="gc-comm" data-guest-groups-community={c.name}>
-                    <span className="gc-comm-pic" style={{ backgroundImage: `url('/brand/communities/${c.photo}.webp')`, backgroundPosition: c.at }}>
-                      <span className="gc-private"><LockIcon aria-hidden="true" />{t('auth:guest.groups.comms.private')}</span>
-                    </span>
+                {communities.map((app) => (
+                  <li key={app.slug} className="gc-comm" data-guest-groups-community={app.slug}>
+                    <a href={projectPath(app.slug)} className="gc-comm-pic" tabIndex={-1} aria-hidden="true">
+                      {app.illustration_url ? (
+                        <picture>
+                          {app.illustration_dark_url ? <source srcSet={app.illustration_dark_url} media="(prefers-color-scheme: dark)" /> : null}
+                          <img src={app.illustration_url} alt="" loading="lazy" draggable={false} />
+                        </picture>
+                      ) : (
+                        <span className="gc-comm-plain"><GuestIcon app={app} size="lg" /></span>
+                      )}
+                    </a>
                     <span className="gc-comm-words">
                       <span>
-                        <b>{t(`auth:guest.groups.names.${c.name}` as 'auth:guest.groups.names.supper')}</b>
-                        <small>{t('auth:guest.groups.comms.members', { count: c.members })}</small>
+                        <b>{app.name}</b>
+                        <small>{t('auth:guest.groups.comms.members', { count: app.member_count || 0 })}</small>
                       </span>
-                      <span className="gc-live"><i />{t('auth:guest.groups.comms.live', { count: c.live })}</span>
+                      {app.description ? <span className="gc-comm-about">{app.description}</span> : null}
+                      {(app.merged_week || 0) > 0 ? (
+                        <span className="gc-live"><i />{t('auth:guest.groups.comms.live', { count: app.merged_week || 0 })}</span>
+                      ) : null}
                       <span className="gc-comm-go">
-                        <button type="button" className="gc-join" data-guest-groups-start="" onClick={start}>{t('auth:guest.groups.comms.join')}</button>
+                        <a href={projectPath(app.slug)} className="gc-join" data-guest-groups-join="">{t('auth:guest.groups.comms.join')}</a>
                         <button type="button" className="gc-link gc-link-quiet" data-guest-groups-start="" onClick={start}>{t('auth:guest.groups.comms.useTemplate')}</button>
                       </span>
                     </span>
@@ -730,6 +739,7 @@ export function GuestCommunities({ waitlist, onStart, apps = null, month = null,
                 ))}
               </ul>
             </section>
+            ) : null}
 
             {/* A NEW WAY TO RUN YOUR COMMUNITY, then Before and Now on the green. */}
             <div className="gc-rule" role="note">

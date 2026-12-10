@@ -214,27 +214,25 @@ draws B3's six `benefit-*` drawings or its `friends.webp`; they were removed.)
 
 ## `communities/` — the photographs on the page about private communities
 
-Six WebP photographs on Version 2 of the page at `/communities` (10 Dec
-2026): the photograph beside each kind of group's templates, and the covers
-of the example communities (the same six, cropped by `background-position`
-in the component). All named in `public/css/app.css` ("THE PAGE ABOUT
-PRIVATE COMMUNITIES, VERSION H") or in `guest-communities.tsx` COMMUNITIES.
+Five WebP photographs on Version 2 of the page at `/communities` (10 Dec
+2026): the photograph beside each kind of group's templates, all named in
+`public/css/app.css` ("THE PAGE ABOUT PRIVATE COMMUNITIES, VERSION H"). The
+communities on that page show their own pictures, from the platform.
 
-**Where they came from.** The product owner supplied the six source images
+**Where they came from.** The product owner supplied the source images
 on 10 Dec 2026 with the page's mockup, as the pictures the mockup's were
-made from. Each was re-encoded to WebP (`cwebp`), the three wide ones
+made from. Each was re-encoded to WebP (`cwebp`), the wide ones
 narrowed to 1200px; the three square ones keep their size. The source of the
 originals and the right to use them were not recorded; **`friends.webp`
 shows real people**, and should be confirmed by whoever supplied it.
 
 | File | What it is | Dimensions | Size |
 |---|---|---|---|
-| `communities/friends.webp` | three friends on steps: Friend groups; the Friday Supper Club's cover | 1200 × 634 | 34.5 KB |
-| `communities/school.webp` | books on a table: School clubs & classes; Room 4B's and Year 9 Readers' covers | 1200 × 800 | 51.5 KB |
-| `communities/doorstep.webp` | a parcel on a doorstep: Elm St. Bakers' cover | 1200 × 676 | 56.2 KB |
-| `communities/studio.webp` | pottery on a wheel: Small businesses & studios; Studio Coffee Rota's cover | 503 × 506 | 20.3 KB |
-| `communities/street.webp` | a street with flowers: Neighborhoods & towns; Lisbon Crew's and Millbrook Volunteers' covers | 505 × 506 | 51.8 KB |
-| `communities/club.webp` | a tennis court: Local clubs; Sunday Run Club's cover | 495 × 507 | 34.1 KB |
+| `communities/friends.webp` | three friends on steps: Friend groups | 1200 × 634 | 34.5 KB |
+| `communities/school.webp` | books on a table: School clubs & classes | 1200 × 800 | 51.5 KB |
+| `communities/studio.webp` | pottery on a wheel: Small businesses & studios | 503 × 506 | 20.3 KB |
+| `communities/street.webp` | a street with flowers: Neighborhoods & towns | 505 × 506 | 51.8 KB |
+| `communities/club.webp` | a tennis court: Local clubs | 495 × 507 | 34.1 KB |
 
 They are decoration (empty `alt`, or a background behind words that read
 without it) and are not in `SHELL_ASSETS`: an offline visitor loses the

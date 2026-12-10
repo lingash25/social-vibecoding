@@ -46,6 +46,19 @@ const STUBS = { stubs: { '../auth/sign-up-from': { noteSignUpFrom() {} } } };
 const text = (html) => html.replace(/<[^>]+>/g, '\n').split('\n').map((t) => t.trim()).filter(Boolean)
   .map((t) => t.replace(/&#x27;/g, "'").replace(/&amp;/g, '&').replace(/&quot;/g, '"'));
 const render = (over = {}) => renderComponent(PAGE, 'GuestCommunities', { waitlist: true, onStart() {}, ...over }, { cache: false, ...STUBS });
+// A public directory: seven featured apps out of order, one not featured.
+const app = (slug, over = {}) => ({ slug, name: `App ${slug}`, description: `About ${slug}`, member_count: 3, merged_week: 0, ...over });
+const DIRECTORY = [
+  app('g', { featured: true, featured_order: 6 }),
+  app('a', { featured: true, featured_order: 0, illustration_url: '/pic/a.webp', illustration_dark_url: '/pic/a-dark.webp', member_count: 12, merged_week: 2 }),
+  app('plain', { member_count: 99, merged_week: 9 }),
+  app('c', { featured: true, featured_order: 2, merged_week: 1, member_count: 1 }),
+  app('b', { featured: true, featured_order: 1 }),
+  app('e', { featured: true, featured_order: 4 }),
+  app('d', { featured: true, featured_order: 3 }),
+  app('f', { featured: true, featured_order: 5 }),
+];
+
 /** The walk-through's own markup, from its frame to the end of its section. */
 const demoOf = (html) => html.slice(html.indexOf('<div class="hr-demo"'), html.indexOf('data-guest-groups-decides'));
 
@@ -67,7 +80,7 @@ test('its frame is the signed-out Home\'s: the Browse menu with this page as its
 });
 
 test('the page, top to bottom: the hero, Browse templates, the communities, the green, How it works, the rules, and Bring your group', () => {
-  const html = render();
+  const html = render({ apps: DIRECTORY });
   assert.deepEqual([...html.matchAll(/<(?:section|div) [^>]*data-guest-groups-(hero|templates|communities|one|how|decides|closing)=""/g)].map((m) => m[1]),
     ['hero', 'templates', 'communities', 'one', 'how', 'decides', 'closing']);
   assert.equal([...html.matchAll(/<h1 /g)].length, 1);
@@ -137,23 +150,37 @@ test('the pictures of made-up apps: one for each kind, hidden from assistive tec
   for (const k of ['timer', 'map', 'garden', 'board']) assert.match(css, new RegExp(`\\.cp-k-${k} \\{`), `.cp-k-${k}`);
 });
 
-test('the communities and the wheel: made-up groups, each named in the catalog', () => {
+test('Communities on Homeroom: the platform\'s first six featured communities, with their own picture, words and figures', () => {
+  const { COMMUNITIES_MAX } = loadTsx(PAGE, STUBS);
+  assert.equal(COMMUNITIES_MAX, 6);
+  const html = render({ apps: DIRECTORY, waitlist: false });
+  // Featured only, in the admin's order, six at most.
+  assert.deepEqual([...html.matchAll(/data-guest-groups-community="([a-z]+)"/g)].map((m) => m[1]), ['a', 'b', 'c', 'd', 'e', 'f']);
+  const first = html.slice(html.indexOf('data-guest-groups-community="a"'), html.indexOf('data-guest-groups-community="b"'));
+  // Its own picture (dark one too), name, description, members and changes live this week.
+  assert.match(first, /<img src="\/pic\/a\.webp" alt="" loading="lazy" draggable="false"\/>/);
+  assert.match(first, /<source srcSet="\/pic\/a-dark\.webp" media="\(prefers-color-scheme: dark\)"\/>/);
+  const words = text(first);
+  for (const line of ['App a', '12 members', 'About a', '2 changes live this week', 'Ask to join', 'Use as template']) assert.ok(words.includes(line), line);
+  // Ask to join opens its own page; no picture falls back to its icon; no change this week, no line.
+  assert.match(first, /<a href="\/app\/a" class="gc-join" data-guest-groups-join="">Ask to join<\/a>/);
+  const second = html.slice(html.indexOf('data-guest-groups-community="b"'), html.indexOf('data-guest-groups-community="c"'));
+  assert.match(second, /class="gc-comm-plain"/);
+  assert.doesNotMatch(second, /live this week/);
+  assert.ok(text(html).includes('1 member'));
+  assert.doesNotMatch(html, /App plain|App g/);
+  // Nothing made up: no list of communities in the page's source.
+  assert.doesNotMatch(read(PAGE), /const COMMUNITIES\b|Friday Supper Club', photo/);
+  // No directory yet, or nothing featured: no section.
+  assert.doesNotMatch(render(), /data-guest-groups-communities/);
+  assert.doesNotMatch(render({ apps: [app('x')] }), /data-guest-groups-communities/);
+});
+
+test('the wheel: twelve templates, each with its made-up group and what it did, turned by Home\'s loop', () => {
   const html = render();
-  assert.deepEqual([...html.matchAll(/data-guest-groups-community="([a-z]+)"/g)].map((m) => m[1]),
-    ['supper', 'run', 'bakers', 'room', 'studio', 'readers', 'lisbon', 'millbrook']);
-  const words = text(html);
-  for (const line of ['Friday Supper Club', '12 members', '2 changes live this week', 'Elm St. Bakers', '1 change live this week', 'Ask to join', 'Use as template', 'Private']) {
-    assert.ok(words.includes(line), line);
-  }
-  // Each cover is one of the shipped photographs.
-  const covers = [...html.matchAll(/\/brand\/communities\/([a-z]+)\.webp/g)].map((m) => m[1]);
-  assert.equal(covers.length, 8);
-  for (const c of covers) assert.ok(fs.existsSync(path.join(ROOT, `public/brand/communities/${c}.webp`)), c);
-  // The wheel: twelve templates, each with its group and what it did; a
-  // picture for the eye, turned by Home's own loop.
   assert.match(html, /<div class="gc-deck"><div class="gc-wheel" aria-hidden="true">/);
   assert.equal([...html.matchAll(/class="gc-wheel-c"/g)].length, 12);
-  assert.ok(words.includes('Maya suggested a dish list'));
+  assert.ok(text(html).includes('Maya suggested a dish list'));
   assert.match(read(PAGE), /useWheelTurn\(root, true, WHEEL, hold, wake, TEMPLATE_WHEEL\);/);
   assert.match(read(HOME), /useWheelTurn\(root, cards\.length >= WHEEL_MIN, cards, hold, wake\);/);
 });
@@ -227,8 +254,9 @@ test('every way in opens the start sheet, says what it does, and notes where the
   assert.equal([...waiting.matchAll(/data-guest-groups-start=""[^>]*>(?:<svg[^>]*>.*?<\/svg>)?Join the waitlist<\/button>/g)].length, 2);
   assert.equal([...open.matchAll(/data-guest-groups-start=""[^>]*>(?:<svg[^>]*>.*?<\/svg>)?Start a community<\/button>/g)].length, 2);
   assert.doesNotMatch(open, /Join the waitlist/);
-  // And the rest: Use template on five cards, Ask to join and Use as template on eight communities.
-  assert.equal([...open.matchAll(/data-guest-groups-start=""/g)].length, 2 + 5 + 8 * 2);
+  // And the rest: Use template on five cards, Use as template on each featured community.
+  assert.equal([...open.matchAll(/data-guest-groups-start=""/g)].length, 2 + 5);
+  assert.equal([...render({ apps: DIRECTORY }).matchAll(/data-guest-groups-start=""/g)].length, 2 + 5 + 6);
   const src = read(PAGE);
   assert.match(src, /const start = useCallback\(\(\) => \{ noteSignUpFrom\('groups'\); onStart\(\); \}, \[onStart\]\);/);
   assert.match(src, /const startLabel = waitlist \? t\('auth:guest\.hero\.joinWaitlist'\) : t\('auth:guest\.groups\.start'\);/);
