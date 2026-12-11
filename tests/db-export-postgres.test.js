@@ -196,7 +196,13 @@ test('the export leaves secret columns out and still restores', { timeout: 12000
   const target = new URL(DSN); target.pathname = '/' + restored;
   // (A newer pg_dump writes one setting an older server does not know.)
   const replay = client > server ? sql.replace(/^SET transaction_timeout = 0;\n/m, '') : sql;
-  execFileSync('psql', ['-X', '-q', '-1', '-v', 'ON_ERROR_STOP=1', '-d', String(target)], { input: replay, stdio: ['pipe', 'ignore', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+  // Statement by statement, as an admin would replay it: one transaction
+  // for the whole schema would hold a lock per table on a server other
+  // suites share. Its commits do not wait for the disk.
+  execFileSync('psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '-d', String(target)], {
+    input: replay, stdio: ['pipe', 'ignore', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, PGOPTIONS: '-c synchronous_commit=off' },
+  });
   copy = new Pool({ connectionString: String(target), max: 1 });
   const read = async (q) => (await copy.query(q)).rows;
   assert.deepEqual(await read(`SELECT username, bio, password ~ '^redacted-[0-9a-f]{16}$' AS blank, anthropic_key_enc, wallet_link_token FROM users WHERE username IN ('ada', 'bob') ORDER BY username`), [
