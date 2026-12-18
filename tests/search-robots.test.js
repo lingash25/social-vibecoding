@@ -67,7 +67,7 @@ test('server.js’s catch-all sends that header, and the shell has one descripti
 
   const head = read('frontend/src/head.html');
   assert.equal((head.match(/<meta name="description"/g) || []).length, 1);
-  assert.match(head, /<meta name="description" content="Homeroom is where people make apps together: suggest a change, vote on it, and see it go live\.">/);
+  assert.match(head, /<meta name="description" content="Use an app, suggest a change, and vote on what ships\. Every app has a community behind it, and you can join in\.">/);
   assert.doesNotMatch(head, /rel="canonical"/, 'the front page’s canonical stays a Link header');
 });
 

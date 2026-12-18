@@ -11,15 +11,23 @@
 //                                     with the project's link preview in its
 //                                     head and its page in words in its
 //                                     body: for a public project only.
-//   GET /api/public/apps/:slug/cover.png   its 1200 x 630 cover.
+//   GET /api/public/apps/:slug/cover.jpg   its 1200 x 630 picture: its
+//                                     Discover picture filling the card, with
+//                                     its icon and name (cover.png, the
+//                                     address older cards name, answers too).
 //   GET /app/:slug/dev/changes/:pr    a change's page, by its pull request
 //   GET /app/:slug/dev/proposals/:id  number or its own id: the shell with
 //                                     the change's link preview in its head
 //                                     (services/change-preview.js), for a
-//                                     change the public board shows.
-//   GET /api/public/apps/:slug/changes/:id/picture.png   its 1200 x 630
-//                                     picture: title, status, project.
-//   GET /api/public/link-preview.png  the front page's 1200 x 630 picture.
+//                                     change the public board shows, and for
+//                                     one of Homeroom's own that its public
+//                                     changelog lists.
+//   GET /api/public/apps/:slug/changes/:id/picture.jpg   its 1200 x 630
+//                                     picture: its public stills or title,
+//                                     and its project (picture.png too).
+//   GET /api/public/link-preview.jpg  the front page's 1200 x 630 picture,
+//                                     which every page without its own card
+//                                     shows (link-preview.png too).
 //   GET /embed/:slug                  the project inside a post on X, for a
 //                                     public project somebody with no
 //                                     account can use (services/
@@ -43,8 +51,9 @@
 // Share copies `/app/<slug>` for a public project (features/dialogs/
 // share.tsx), which a member's shell opens as the app and anybody else's as
 // the project's page. Mounted BEFORE the catch-all, which would answer the
-// page with a plain index.html; anything that is not a listed public project
-// falls through to it, so a link to a private one discloses nothing.
+// page with the front page's card (fallbackShell); anything that is not a
+// listed public project falls through to it, so a link to a private one
+// discloses nothing.
 
 const fs = require('fs');
 const path = require('path');
@@ -54,6 +63,9 @@ const log = require('../services/logger');
 const { listPublicApps } = require('../services/public-app-directory');
 const preview = require('../services/project-preview');
 const changePreview = require('../services/change-preview');
+const linkPicture = require('../services/link-picture');
+const { publicStillsFor, publicChangelogStills } = require('../services/shots-public');
+const mediaStore = require('../services/media-store');
 const embed = require('../services/project-embed');
 const { applyShellDocumentHeaders, shellAssetCacheControl } = require('../services/static-cache');
 const { publicProjectReadLimiter } = require('../middleware/rate-limits');
@@ -70,10 +82,9 @@ const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,99}$/;
 // chat is unfurled by every client at once.
 const ENTRY_TTL_MS = 60 * 1000;
 const ENTRY_MAX = 500;
-const COVER_MAX = 200;
-// How much of a card picture is read to learn its size: its header, never
-// the whole file (up to 1 MB) for every link somebody pastes.
-const PICTURE_HEAD_BYTES = 128 * 1024;
+// Drawn pictures kept per process, each kind: a card is a JPEG of about
+// 100 to 250 KB.
+const PICTURE_MAX = 60;
 // The sitemap, rebuilt at most this often: crawlers read it rarely, and the
 // directory query is the landing's own.
 const SITEMAP_TTL_MS = 10 * 60 * 1000;
@@ -183,9 +194,8 @@ function projectPreviewRoutes(config) {
     }
   }
 
-  // The public project, its icon's bytes, whether its cover can be drawn,
-  // and its own wide card picture when it has one; null for anything the
-  // public directory does not list.
+  // The public project and its icon's bytes; null for anything the public
+  // directory does not list.
   async function entryFor(slug) {
     const hit = entries.get(slug);
     if (hit && hit.expiresAt > Date.now()) return hit.entry;
@@ -199,26 +209,36 @@ function projectPreviewRoutes(config) {
       const icon = iconId
         ? (await pool.query('SELECT content_type, data FROM app_icons WHERE id = $1', [iconId])).rows[0] || null
         : null;
-      const iconBytes = icon ? { contentType: icon.content_type, data: icon.data } : null;
-      const cover = preview.canDrawCover(app, iconBytes);
-      // An icon the cover cannot be drawn from is the link's picture itself:
-      // its size is read off its bytes, so the link can say it.
-      const iconSize = !cover && iconBytes ? preview.pictureSize(iconBytes.data) : null;
-      // The picture its group chose for its card (the public directory's
-      // `illustration_url`, which anybody may already fetch): the link's
-      // picture when it is wide. A read that fails leaves the cover.
-      const pictureId = app.illustration_url ? app.illustration_url.split('/').pop() : null;
-      const stored = pictureId
-        ? (await pool.query(
-          'SELECT content_type, substring(data FROM 1 FOR $2) AS head FROM app_illustrations WHERE id = $1',
-          [pictureId, PICTURE_HEAD_BYTES]).catch(() => ({ rows: [] }))).rows[0] || null
-        : null;
-      const picture = stored ? preview.sharePicture(app, { contentType: stored.content_type, data: stored.head }) : null;
-      entry = { app, icon: iconBytes, cover, iconSize, picture };
+      entry = { app, icon: icon ? { contentType: icon.content_type, data: icon.data } : null };
     }
     if (entries.size >= ENTRY_MAX) entries.clear();
     entries.set(slug, { entry, expiresAt: Date.now() + ENTRY_TTL_MS });
     return entry;
+  }
+
+  // Homeroom's own project, as a change's link names it: for the changes
+  // its public changelog lists (services/changelog.js), and nothing else.
+  // Null for any other address.
+  let platform = null;
+  async function platformEntryFor(slug) {
+    if (!platform || platform.expiresAt <= Date.now()) {
+      const app = await changelog.platformApp(pool);
+      platform = {
+        entry: app ? { app: { id: app.id, slug: app.slug, name: 'Homeroom' }, icon: null, platform: true } : null,
+        expiresAt: Date.now() + SITEMAP_TTL_MS,
+      };
+    }
+    return platform.entry && platform.entry.app.slug === slug ? platform.entry : null;
+  }
+
+  async function changeEntryFor(slug) {
+    return (await entryFor(slug)) || platformEntryFor(slug);
+  }
+
+  // The address a picture names: the platform's configured one on
+  // production, else the request's own.
+  function pictureAddress(req) {
+    return linkPicture.addressOf(listedOrigin(req));
   }
 
   // The front page, signed out: the shell with what Homeroom is in its head
@@ -261,9 +281,6 @@ function projectPreviewRoutes(config) {
       if (!entry) return next();
       const html = await fs.promises.readFile(INDEX_PATH, 'utf8');
       const tags = preview.previewTags(entry.app, requestOrigin(req) || '', {
-        cover: entry.cover,
-        imageSize: entry.iconSize,
-        picture: entry.picture,
         player: !!embed.embedFor(entry.app, { sign: false }),
         canonical: listedOrigin(req),
       });
@@ -277,24 +294,35 @@ function projectPreviewRoutes(config) {
     }
   });
 
-  router.get('/api/public/apps/:slug/cover.png', publicProjectReadLimiter, async (req, res) => {
+  // The project's picture (project-preview.js coverJpeg), drawn from its
+  // icon and the picture its group chose for its card (the public
+  // directory's `illustration_url`, which anybody may already fetch).
+  // `cover.png` is the address cards pasted before this one name.
+  router.get(['/api/public/apps/:slug/cover.jpg', '/api/public/apps/:slug/cover.png'], publicProjectReadLimiter, async (req, res) => {
     const slug = String(req.params.slug || '');
     if (!SLUG_RE.test(slug)) return res.status(404).end();
     try {
       const entry = await entryFor(slug);
-      if (!entry || !entry.cover) return res.status(404).end();
-      const key = [slug, entry.app.icon_url || '', entry.app.icon_emoji || '', entry.app.icon_color || ''].join('|');
-      let png = covers.get(key);
-      if (!png) {
-        png = preview.coverPng(entry.app, entry.icon);
-        if (!png) return res.status(404).end();
-        if (covers.size >= COVER_MAX) covers.clear();
-        covers.set(key, png);
+      if (!entry) return res.status(404).end();
+      const address = pictureAddress(req);
+      const key = [slug, preview.coverVersion(entry.app), address].join('|');
+      let jpeg = covers.get(key);
+      if (!jpeg) {
+        const pictureId = entry.app.illustration_url ? entry.app.illustration_url.split('/').pop() : null;
+        // A picture that cannot be read leaves the icon on the project's colour.
+        const stored = pictureId
+          ? (await pool.query('SELECT content_type, data FROM app_illustrations WHERE id = $1', [pictureId])
+            .catch(() => ({ rows: [] }))).rows[0] || null
+          : null;
+        const picture = stored ? { contentType: stored.content_type, data: stored.data } : null;
+        jpeg = await preview.coverJpeg(entry.app, { icon: entry.icon, picture, address });
+        if (covers.size >= PICTURE_MAX) covers.clear();
+        covers.set(key, jpeg);
       }
-      res.set('Content-Type', 'image/png');
+      res.set('Content-Type', 'image/jpeg');
       res.set('X-Content-Type-Options', 'nosniff');
       res.set('Cache-Control', 'public, max-age=3600');
-      return res.send(png);
+      return res.send(jpeg);
     } catch (err) {
       log.error('project-preview', 'Drawing a cover failed', { slug, err: err.message });
       return res.status(500).end();
@@ -409,10 +437,12 @@ function projectPreviewRoutes(config) {
   // A change is previewed only on a project the public directory lists
   // (entryFor), and only when the project's board already shows it to
   // anybody: up for a vote, going live, live, closed after it got a pull
-  // request, or shared to the board. A private thread's draft, a session
-  // nobody shared and anything on a private project fall through to the
-  // shell with its generic tags, so a pasted link discloses nothing.
-  // Static text, each whole, so the SQL checker reads both (sql-validation).
+  // request, or shared to the board. On Homeroom's own project
+  // (platformEntryFor) only a change the public changelog lists is: merged,
+  // live and numbered. A private thread's draft, a session nobody shared and
+  // anything on a private project fall through to the shell with the front
+  // page's card, so a pasted link discloses nothing.
+  // Static text, each whole, so the SQL checker reads them (sql-validation).
   // Several sessions can share a pull request number; the newest one that is
   // listed is the change its page shows.
   const CHANGE_BY_ID_SQL = `SELECT cs.id, cs.pr_number, cs.pr_title, cs.proposed_pr_title, cs.session_title,
@@ -430,18 +460,80 @@ function projectPreviewRoutes(config) {
           OR (cs.status IN ('archived', 'closed') AND cs.pr_number IS NOT NULL)
           OR cs.shared_at IS NOT NULL)
    ORDER BY cs.id DESC LIMIT 1`;
+  // Homeroom's own: the public changelog's rule (services/changelog.js).
+  const LIVE_CHANGE_BY_ID_SQL = `SELECT cs.id, cs.pr_number, cs.pr_title, cs.proposed_pr_title, cs.session_title,
+         cs.status, cs.pr_summary_md, cs.merged_at AS moved_at
+    FROM chat_sessions cs
+   WHERE cs.app_id = $1 AND cs.id = $2
+     AND cs.status = 'merged' AND cs.live_at IS NOT NULL AND cs.pr_number IS NOT NULL`;
+  const LIVE_CHANGE_BY_PR_SQL = `SELECT cs.id, cs.pr_number, cs.pr_title, cs.proposed_pr_title, cs.session_title,
+         cs.status, cs.pr_summary_md, cs.merged_at AS moved_at
+    FROM chat_sessions cs
+   WHERE cs.app_id = $1 AND cs.pr_number = $2
+     AND cs.status = 'merged' AND cs.live_at IS NOT NULL AND cs.pr_number IS NOT NULL
+   ORDER BY cs.id DESC LIMIT 1`;
 
-  async function changeFor(app, { id = null, pr = null }) {
-    const key = `${app.slug}|${id || ''}|${pr || ''}`;
+  async function changeFor(entry, { id = null, pr = null }) {
+    const key = `${entry.app.slug}|${id || ''}|${pr || ''}`;
     const hit = changes.get(key);
     if (hit && hit.expiresAt > Date.now()) return hit.row;
-    const { rows } = id
-      ? await pool.query(CHANGE_BY_ID_SQL, [app.id, id])
-      : await pool.query(CHANGE_BY_PR_SQL, [app.id, pr]);
+    let rows;
+    if (entry.platform) {
+      ({ rows } = id
+        ? await pool.query(LIVE_CHANGE_BY_ID_SQL, [entry.app.id, id])
+        : await pool.query(LIVE_CHANGE_BY_PR_SQL, [entry.app.id, pr]));
+    } else {
+      ({ rows } = id
+        ? await pool.query(CHANGE_BY_ID_SQL, [entry.app.id, id])
+        : await pool.query(CHANGE_BY_PR_SQL, [entry.app.id, pr]));
+    }
     const row = rows[0] || null;
     if (changes.size >= ENTRY_MAX) changes.clear();
     changes.set(key, { row, expiresAt: Date.now() + ENTRY_TTL_MS });
     return row;
+  }
+
+  // The change's public stills (services/shots-public.js), as artifact ids:
+  // its before and after pair while it is up for a vote, its after still
+  // once it is live (on Homeroom's own project, the one the changelog
+  // shows), else null. A read that fails leaves the card its title.
+  const stillsSeen = new Map();
+  async function stillsFor(entry, row) {
+    const key = `${entry.app.slug}|${row.id}|${row.status}`;
+    const hit = stillsSeen.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.stills;
+    const id = Number(row.id);
+    let stills = null;
+    try {
+      if (entry.platform) {
+        const pick = (await publicChangelogStills(pool, [id])).get(id);
+        if (pick && pick.slug === entry.app.slug && pick.after) stills = { before: null, after: pick.after };
+      } else if (row.status === 'promoted' || row.status === 'merging') {
+        const pick = (await publicStillsFor(pool, [id])).get(id);
+        if (pick && pick.slug === entry.app.slug && pick.after) stills = { before: pick.before || null, after: pick.after };
+      } else if (row.status === 'merged') {
+        const pick = (await publicStillsFor(pool, [id], { live: true })).get(id);
+        if (pick && pick.slug === entry.app.slug && pick.after) stills = { before: null, after: pick.after };
+      }
+    } catch (err) {
+      log.error('project-preview', 'Reading a change\'s public stills failed', { id, err: err.message });
+    }
+    if (stillsSeen.size >= ENTRY_MAX) stillsSeen.clear();
+    stillsSeen.set(key, { stills, expiresAt: Date.now() + ENTRY_TTL_MS });
+    return stills;
+  }
+
+  // One still's bytes, or null when it cannot be read.
+  async function stillBytes(artifactId) {
+    if (!artifactId) return null;
+    try {
+      const { rows } = await pool.query('SELECT object_key FROM shot_artifacts WHERE id = $1', [artifactId]);
+      if (!rows[0] || !rows[0].object_key) return null;
+      return await mediaStore.bytes(mediaStore.getStore(), { object_key: rows[0].object_key });
+    } catch (err) {
+      log.error('project-preview', 'Reading a still for a change picture failed', { artifactId, err: err.message });
+      return null;
+    }
   }
 
   const NUMBER_RE = /^[1-9][0-9]{0,9}$/;
@@ -451,14 +543,15 @@ function projectPreviewRoutes(config) {
     const slug = String(req.params.slug || '');
     if (!SLUG_RE.test(slug)) return next();
     try {
-      const entry = await entryFor(slug);
+      const entry = await changeEntryFor(slug);
       if (!entry) return next();
-      const row = await changeFor(entry.app, lookup);
+      const row = await changeFor(entry, lookup);
       if (!row) return next();
       const html = await fs.promises.readFile(INDEX_PATH, 'utf8');
       const tags = changePreview.changeTags(row, entry.app, {
         origin: requestOrigin(req) || '',
         canonical: listedOrigin(req),
+        stills: await stillsFor(entry, row),
       });
       res.setHeader('Cache-Control', shellAssetCacheControl('index.html'));
       applyShellDocumentHeaders(res, INDEX_PATH);
@@ -483,41 +576,57 @@ function projectPreviewRoutes(config) {
     return serveChange(req, res, next, { id: Number(id) });
   });
 
-  // The front page's picture (project-preview.js LANDING_PICTURE): drawn
-  // once per process, the same bytes for everybody.
-  let brandPicture = null;
-  router.get(preview.LANDING_PICTURE.path, publicProjectReadLimiter, async (req, res) => {
+  // The front page's picture (project-preview.js LANDING_PICTURE), which
+  // every page without its own card shows too: drawn once per address, the
+  // same bytes for everybody. LEGACY_LANDING_PATH is the address cards
+  // pasted before it name.
+  const general = new Map();
+  router.get([preview.LANDING_PICTURE.path, preview.LEGACY_LANDING_PATH], publicProjectReadLimiter, async (req, res) => {
     try {
-      if (!brandPicture) brandPicture = await changePreview.brandPng();
-      res.set('Content-Type', 'image/png');
+      const address = pictureAddress(req);
+      let jpeg = general.get(address);
+      if (!jpeg) {
+        jpeg = await linkPicture.generalJpeg({ address });
+        if (general.size >= 4) general.clear();
+        general.set(address, jpeg);
+      }
+      res.set('Content-Type', 'image/jpeg');
       res.set('X-Content-Type-Options', 'nosniff');
       res.set('Cache-Control', 'public, max-age=86400');
-      return res.send(brandPicture);
+      return res.send(jpeg);
     } catch (err) {
       log.error('project-preview', 'Drawing the front page\'s picture failed', { err: err.message });
       return res.status(500).end();
     }
   });
 
-  router.get('/api/public/apps/:slug/changes/:id/picture.png', publicProjectReadLimiter, async (req, res) => {
+  router.get(['/api/public/apps/:slug/changes/:id/picture.jpg', '/api/public/apps/:slug/changes/:id/picture.png'], publicProjectReadLimiter, async (req, res) => {
     const slug = String(req.params.slug || '');
     const id = String(req.params.id || '');
     if (!SLUG_RE.test(slug) || !NUMBER_RE.test(id)) return res.status(404).end();
     try {
-      const entry = await entryFor(slug);
-      const row = entry ? await changeFor(entry.app, { id: Number(id) }) : null;
+      const entry = await changeEntryFor(slug);
+      const row = entry ? await changeFor(entry, { id: Number(id) }) : null;
       if (!row) return res.status(404).end();
-      const key = `${slug}|${changePreview.changePicturePath(slug, row)}|${changePreview.changeTitle(row)}|${entry.app.name || ''}`;
-      let png = pictures.get(key);
-      if (!png) {
-        png = await changePreview.changePng(row, entry.app);
-        if (pictures.size >= COVER_MAX) pictures.clear();
-        pictures.set(key, png);
+      const stills = await stillsFor(entry, row);
+      const address = pictureAddress(req);
+      const app = entry.app;
+      const key = [slug, changePreview.changePicturePath(slug, row, stills), changePreview.changeTitle(row),
+        app.name || '', app.icon_url || '', app.icon_emoji || '', address].join('|');
+      let jpeg = pictures.get(key);
+      if (!jpeg) {
+        const icon = entry.platform ? await linkPicture.homeroomMark() : await preview.iconPng(app, entry.icon);
+        const [before, after] = stills
+          ? await Promise.all([stillBytes(stills.before), stillBytes(stills.after)])
+          : [null, null];
+        jpeg = await changePreview.changeJpeg(row, app, { icon, before, after, address });
+        if (pictures.size >= PICTURE_MAX) pictures.clear();
+        pictures.set(key, jpeg);
       }
-      res.set('Content-Type', 'image/png');
+      res.set('Content-Type', 'image/jpeg');
       res.set('X-Content-Type-Options', 'nosniff');
       res.set('Cache-Control', 'public, max-age=3600');
-      return res.send(png);
+      return res.send(jpeg);
     } catch (err) {
       log.error('project-preview', 'Drawing a change picture failed', { slug, id, err: err.message });
       return res.status(500).end();
@@ -527,7 +636,21 @@ function projectPreviewRoutes(config) {
   return router;
 }
 
+/**
+ * The shell document for somebody with no session at an address no route
+ * answered with a card of its own (server.js's catch-all: a private or
+ * unknown project, a signed-in screen, a change nobody may see): the front
+ * page's card in its head (project-preview.js fallbackTags), so a pasted
+ * link shows what Homeroom is. No address is named, the page keeps its
+ * noindex header, and its <title> stays the shell's.
+ */
+async function fallbackShell(req) {
+  const html = await fs.promises.readFile(INDEX_PATH, 'utf8');
+  return preview.withHead(html, preview.fallbackTags({ origin: requestOrigin(req) }), 'Homeroom');
+}
+
 module.exports = projectPreviewRoutes;
+module.exports.fallbackShell = fallbackShell;
 module.exports.robotsTxt = robotsTxt;
 module.exports.sitemapXml = sitemapXml;
 module.exports.worthListing = worthListing;

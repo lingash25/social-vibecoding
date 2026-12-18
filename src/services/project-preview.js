@@ -21,35 +21,29 @@
 //                             and a link to each listed public project.
 //   withBody(html, block)     the shell document with that block as the last
 //                             thing in its <body>.
-//   pictureSize(bytes)        a picture's width and height, read from its
-//                             first bytes (PNG, JPEG, GIF, WebP).
-//   sharePicture(app, stored) the project's own card picture (the one its
-//                             group chose, which Discover and Communities
-//                             show) when it is wide enough for a link's
-//                             large frame, with its real size and kind.
-//   coverPng(app, icon)       the cover, 1200 x 630: the project's colour
-//                             with its icon in the middle, the picture its
-//                             Discover card shows. No words in it; the chat
-//                             app draws the title and description.
+//   fallbackTags({ origin })  the front page's card for every page a visitor
+//                             with no session opens that has none of its own
+//                             (a private or unknown project, a signed-in
+//                             screen): its title, description and picture,
+//                             and no address, so nothing names that page.
+//   coverJpeg(app, { icon, picture, address })
+//                             the project's picture, 1200 x 630
+//                             (link-picture.js projectJpeg): its Discover
+//                             picture filling the card, its icon and name on
+//                             a dark band along the bottom.
 //
 // Only a project the public directory lists (public-app-directory.js) gets
 // any of this; every other address is the shell as `app.get('*')` serves it,
 // so a link to a private project discloses nothing.
 
-const { PNG } = require('pngjs');
+const crypto = require('crypto');
+const sharp = require('sharp');
 const emojiTile = require('./emoji-tile');
 const embed = require('./project-embed');
+const linkPicture = require('./link-picture');
 
-const WIDTH = 1200;
-const HEIGHT = 630;
-const TILE = 300;
-const RADIUS = 66;
-const SHADOW = 36;
-const SHADOW_DROP = 10;
-const SHADOW_ALPHA = 0.28;
-// A count shows only from the cards' minimum (guest-data.ts MIN_MEMBERS):
-// a small one reads as a project nobody uses.
-const MIN_MEMBERS = 25;
+const WIDTH = linkPicture.WIDTH;
+const HEIGHT = linkPicture.HEIGHT;
 // The client's fallbacks (frontend/src/lib/community-color.ts): a project
 // with no icon at all takes its name's swatch, anything else unreadable the
 // graphite.
@@ -60,29 +54,30 @@ function escapeAttr(value) {
   return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-// The shell document's own description (frontend/src/head.html), one line.
-// `withPreview` takes it out before inserting a project's, so the page has
-// exactly one. A document from an older build has none, and the removal is
-// a no-op.
-// The front page's own words, signed out (request 7166). The description is
-// head.html's sentence; the title says the same promise with the vote in it,
-// where the bare word "Homeroom" told a search result nothing.
-const LANDING_TITLE = 'Homeroom: make apps together, one vote at a time';
-const LANDING_DESCRIPTION = 'Homeroom is where people make apps together: suggest a change, vote on it, and see it go live.';
-// The picture a shared link to the front page shows (request 7407): the
-// brand line in Source Serif on the brand's cream, with the wordmark, at
-// exactly 1200 x 630 so no chat app crops it, drawn by change-preview.js
-// brandPng and served by routes/project-preview.js. It replaced the clouds
-// behind the landing's hero, a 16:9 photo with no words that every
-// previewer cropped.
+// The front page's own words, signed out, and every page's without its own
+// card. The description is head.html's sentence; the title says what
+// Homeroom is, where the bare word "Homeroom" told a search result nothing.
+const LANDING_TITLE = 'Homeroom: apps the internet builds together';
+const LANDING_DESCRIPTION = 'Use an app, suggest a change, and vote on what ships. Every app has a community behind it, and you can join in.';
+// The picture a shared link to the front page shows (link-picture.js
+// generalJpeg): the home page's sky with the line in Source Serif, the
+// wordmark and address along the top and the landing's four people along
+// the bottom, at exactly 1200 x 630 so no chat app crops it. Served by
+// routes/project-preview.js, which also answers LEGACY_LANDING_PATH, the
+// address cards pasted before it still name.
 const LANDING_PICTURE = {
-  path: '/api/public/link-preview.png', width: 1200, height: 630, type: 'image/png',
-  alt: 'AI made everyone a builder. Homeroom makes building multiplayer.',
+  path: '/api/public/link-preview.jpg', width: 1200, height: 630, type: 'image/jpeg',
+  alt: 'Apps the internet builds together, on Homeroom: a sky over four people working on laptops and a tablet.',
 };
+const LEGACY_LANDING_PATH = '/api/public/link-preview.png';
 const LANDING_LOGO_PATH = '/brand/homeroom-mark.png';
 const ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/;
 
-const SHELL_DESCRIPTION_RE = /[ \t]*<meta name="description" content="Homeroom is where people make apps together: suggest a change, vote on it, and see it go live\.">\n?/;
+// The shell document's own description (frontend/src/head.html), one line.
+// `withHead` takes it out before inserting a page's, so the page has
+// exactly one. A document from an older build has none, and the removal is
+// a no-op.
+const SHELL_DESCRIPTION_RE = /[ \t]*<meta name="description" content="Use an app, suggest a change, and vote on what ships\. Every app has a community behind it, and you can join in\.">\n?/;
 
 /**
  * JSON for an inline data block: `<`, `>`, `&` and the two line separators
@@ -132,18 +127,24 @@ function colorFromPixels(png) {
   return hexOf([r / n, g / n, b / n]);
 }
 
-/** The icon, decoded, when it can be drawn: a PNG file, or an emoji with a picture. */
-function iconPicture(app, icon) {
-  if (icon && /png/i.test(icon.contentType || '') && icon.data) {
-    try { return PNG.sync.read(icon.data); } catch { return null; }
-  }
-  if (app.icon_emoji) {
-    const tile = emojiTile.tilePng({ emoji: app.icon_emoji, color: '#ffffff' });
-    if (tile) {
-      try { return PNG.sync.read(tile); } catch { return null; }
+// The icon kinds a card draws from a project's own file. An SVG is left
+// out: its markup is the project's, and the server draws no markup it did
+// not write.
+const ICON_TYPES = /^image\/(png|jpeg|webp|gif)$/i;
+
+/**
+ * The icon as PNG bytes a card can draw: the project's own file, else its
+ * emoji on a white tile (emoji-tile.js), else null.
+ */
+async function iconPng(app, icon) {
+  if (icon && icon.data && ICON_TYPES.test(icon.contentType || '')) {
+    try {
+      return await sharp(icon.data).png().toBuffer();
+    } catch {
+      // An unreadable file: the emoji, if it has one.
     }
   }
-  return null;
+  return app.icon_emoji ? emojiTile.tilePng({ emoji: app.icon_emoji, color: '#ffffff' }) || null : null;
 }
 
 /** The cover's colour: the one the project set, else its icon's, else its name's swatch. */
@@ -154,199 +155,70 @@ function coverColor(app, picture) {
   return emojiTile.parseColor(read || (app.icon_url || app.icon_emoji ? GRAPHITE : swatchFor(app.slug || '')));
 }
 
-/** Whether `coverPng` can draw this project's icon (else the link uses the icon itself). */
-function canDrawCover(app, icon) {
-  return !!iconPicture(app, icon);
-}
-
-// Bilinear sample of `src` at (x, y) in its own pixels.
-function sample(src, x, y) {
-  const x0 = Math.max(0, Math.min(src.width - 1, Math.floor(x)));
-  const y0 = Math.max(0, Math.min(src.height - 1, Math.floor(y)));
-  const x1 = Math.min(src.width - 1, x0 + 1);
-  const y1 = Math.min(src.height - 1, y0 + 1);
-  const fx = x - x0; const fy = y - y0;
-  const out = [0, 0, 0, 0];
-  for (let c = 0; c < 4; c += 1) {
-    const at = (px, py) => src.data[(py * src.width + px) * 4 + c];
-    const top = at(x0, y0) * (1 - fx) + at(x1, y0) * fx;
-    const bottom = at(x0, y1) * (1 - fx) + at(x1, y1) * fx;
-    out[c] = top * (1 - fy) + bottom * fy;
-  }
-  return out;
-}
-
-// How far (x, y) is outside a TILE x TILE square with RADIUS corners; 0 or
-// less inside it.
-function roundedDistance(x, y) {
-  const cx = x < RADIUS ? RADIUS : x > TILE - RADIUS ? TILE - RADIUS : x;
-  const cy = y < RADIUS ? RADIUS : y > TILE - RADIUS ? TILE - RADIUS : y;
-  return Math.hypot(x - cx, y - cy) - RADIUS;
-}
-
-// How much of the tile covers pixel (x, y): 0 outside, 1 inside, a soft
-// edge of one pixel.
-function cornerCover(x, y) {
-  return Math.max(0, Math.min(1, 0.5 - roundedDistance(x, y)));
-}
+// The kinds of picture a card draws from the project's own card picture.
+const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 
 /**
- * The cover, as PNG bytes: the project's colour, with its icon on a rounded
- * tile in the middle, on a white ground where the icon is see-through.
- * Null when its icon cannot be drawn (a JPEG, WebP or GIF file: the server
- * has no decoder for those).
+ * The project's picture, 1200 x 630 JPEG bytes (link-picture.js
+ * projectJpeg). `icon` is its icon file ({ contentType, data }) or null;
+ * `picture` its card picture, the one its group chose for Discover, or null;
+ * `address` the host the card names.
  */
-function coverPng(app, icon) {
-  const picture = iconPicture(app, icon);
-  if (!picture) return null;
-  const [br, bg, bb] = coverColor(app, picture);
-  const out = new PNG({ width: WIDTH, height: HEIGHT });
-  for (let i = 0; i < out.data.length; i += 4) {
-    out.data[i] = br; out.data[i + 1] = bg; out.data[i + 2] = bb; out.data[i + 3] = 255;
+async function coverJpeg(app, { icon = null, picture = null, address = '' } = {}) {
+  const drawn = await iconPng(app, icon);
+  let pixels = null;
+  if (drawn) {
+    pixels = await sharp(drawn).ensureAlpha().raw().toBuffer().then((data) => ({ data })).catch(() => null);
   }
-  const left = Math.round((WIDTH - TILE) / 2);
-  const top = Math.round((HEIGHT - TILE) / 2);
-  // A soft shadow under the tile, as the cards' covers draw it, so an icon
-  // whose own ground is the cover's colour still reads as a tile.
-  for (let y = -SHADOW; y < TILE + SHADOW + SHADOW_DROP; y += 1) {
-    for (let x = -SHADOW; x < TILE + SHADOW; x += 1) {
-      const d = roundedDistance(x + 0.5, y + 0.5 - SHADOW_DROP);
-      if (d <= 0 || d >= SHADOW) continue;
-      const shade = SHADOW_ALPHA * (1 - d / SHADOW) ** 2;
-      const o = ((top + y) * WIDTH + left + x) * 4;
-      if (o < 0 || o >= out.data.length) continue;
-      out.data[o] = Math.round(br * (1 - shade));
-      out.data[o + 1] = Math.round(bg * (1 - shade));
-      out.data[o + 2] = Math.round(bb * (1 - shade));
-    }
-  }
-  const sx = picture.width / TILE;
-  const sy = picture.height / TILE;
-  for (let y = 0; y < TILE; y += 1) {
-    for (let x = 0; x < TILE; x += 1) {
-      const cover = cornerCover(x + 0.5, y + 0.5);
-      if (!cover) continue;
-      const [r, g, b, a] = sample(picture, (x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5);
-      // The icon over white, then the tile over the cover's colour.
-      const ia = a / 255;
-      const tr = r * ia + 255 * (1 - ia);
-      const tg = g * ia + 255 * (1 - ia);
-      const tb = b * ia + 255 * (1 - ia);
-      const o = ((top + y) * WIDTH + left + x) * 4;
-      out.data[o] = Math.round(tr * cover + br * (1 - cover));
-      out.data[o + 1] = Math.round(tg * cover + bg * (1 - cover));
-      out.data[o + 2] = Math.round(tb * cover + bb * (1 - cover));
-    }
-  }
-  return PNG.sync.write(out, { colorType: 2 });
+  const color = hexOf(coverColor(app, pixels));
+  const own = picture && picture.data && PICTURE_TYPES.includes(picture.contentType) ? picture.data : null;
+  return linkPicture.projectJpeg({
+    name: app.name || app.slug || '', color, icon: drawn, picture: own, address,
+  });
 }
 
-/**
- * A picture's width and height from its header, or null when they cannot be
- * read. Reads the first bytes only and decodes nothing, so it also answers
- * for the kinds `coverPng` cannot draw (JPEG, WebP, GIF).
- */
-function pictureSize(bytes) {
-  const b = Buffer.isBuffer(bytes) ? bytes : null;
-  if (!b || b.length < 24) return null;
-  const sized = (width, height) => (width > 0 && height > 0 ? { width, height } : null);
-  if (b.readUInt32BE(0) === 0x89504e47 && b.toString('latin1', 12, 16) === 'IHDR') {
-    return sized(b.readUInt32BE(16), b.readUInt32BE(20));
-  }
-  if (b.toString('latin1', 0, 3) === 'GIF') return sized(b.readUInt16LE(6), b.readUInt16LE(8));
-  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' && b.length >= 30) {
-    const kind = b.toString('latin1', 12, 16);
-    if (kind === 'VP8 ') return sized(b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff);
-    if (kind === 'VP8L') {
-      const bits = b.readUInt32LE(21);
-      return sized((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
-    }
-    if (kind === 'VP8X') return sized(b.readUIntLE(24, 3) + 1, b.readUIntLE(27, 3) + 1);
-    return null;
-  }
-  if (b[0] === 0xff && b[1] === 0xd8) {
-    // JPEG: walk the segments to the frame header, which holds the size.
-    let at = 2;
-    while (at + 9 < b.length) {
-      if (b[at] !== 0xff) return null;
-      const marker = b[at + 1];
-      if (marker === 0xff) { at += 1; continue; }
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return sized(b.readUInt16BE(at + 7), b.readUInt16BE(at + 5));
-      }
-      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
-      at += 2 + b.readUInt16BE(at + 2);
-    }
-  }
-  return null;
-}
-
-// A card picture is the link's picture only when it is wide: a square or a
-// tall one is cropped by a large frame, which is the fault this replaces
-// (request 7166: a square icon in a wide frame). 1.3 lets a 4:3 picture in;
-// 600 is the least width a large card is drawn sharp at.
-const WIDE_RATIO = 1.3;
-const WIDE_MIN_WIDTH = 600;
-const SHARE_PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
-
-/**
- * The project's own card picture as its link's picture: where it is served,
- * its width and height as read off `stored.data` (its first bytes are
- * enough), and its kind. Null when the project has none, its size cannot be
- * read, its kind is not one a chat app draws, or it is not wide.
- */
-function sharePicture(app, stored) {
-  const path = app && typeof app.illustration_url === 'string' && /^\/app-illustrations\/[a-f0-9]{32}$/.test(app.illustration_url)
-    ? app.illustration_url : null;
-  const type = stored && SHARE_PICTURE_TYPES.includes(stored.contentType) ? stored.contentType : null;
-  const size = path && type ? pictureSize(stored.data) : null;
-  if (!size || size.width < WIDE_MIN_WIDTH || size.width < size.height * WIDE_RATIO) return null;
-  return { path, width: size.width, height: size.height, type };
-}
-
-/** What the link says the project is: its own words, and its members once there are enough to say. */
+/** What the link says the project is: its own words, and that it is made together. */
 function descriptionOf(app) {
   const own = app.description ? String(app.description).trim() : '';
-  const members = Number(app.member_count) || 0;
-  const together = members >= MIN_MEMBERS
-    ? `${members} members are making it together on Homeroom.`
-    : 'Made together on Homeroom.';
+  const together = 'Made together on Homeroom.';
   return own ? `${own}${/[.!?…]$/.test(own) ? '' : '.'} ${together}` : together;
+}
+
+/**
+ * What the cover is drawn from, as a short version for its address: a chat
+ * app keeps a card's picture by its address, so a new name, icon or picture
+ * gets a new one and is fetched again.
+ */
+function coverVersion(app) {
+  const from = [app.name, app.icon_url, app.icon_emoji, app.icon_color, app.illustration_url]
+    .map((v) => (v == null ? '' : String(v))).join('|');
+  return crypto.createHash('sha256').update(from).digest('hex').slice(0, 10);
 }
 
 /** The address of a project's page, and of its cover. */
 function pageUrl(origin, slug) { return `${origin}/app/${encodeURIComponent(slug)}`; }
-function coverPath(slug) { return `/api/public/apps/${encodeURIComponent(slug)}/cover.png`; }
+function coverPath(slug, version = '') {
+  return `/api/public/apps/${encodeURIComponent(slug)}/cover.jpg${version ? `?v=${encodeURIComponent(version)}` : ''}`;
+}
 
 /**
- * The head tags for a public project's page. `cover`: whether the cover can
- * be drawn (canDrawCover); without it the picture is the project's icon, and
- * the card a small one. `imageSize`: that icon's width and height when the
- * server could read them (pictureSize), said beside it as the cover's are.
- * `picture`: the project's own wide card picture (sharePicture), which is
- * the link's picture in place of the cover whenever there is one, on a large
- * card, with its own size and kind said beside it.
- * `player`: whether the project can be used in a post
- * on X (services/project-embed.js embedFor), which makes X's card a frame
- * around its embed page, with the picture as the still before it plays and
- * where X runs no players. X shows no player without a picture.
+ * The head tags for a public project's page. Its picture is always its
+ * cover (coverJpeg), on a large card. `player`: whether the project can be
+ * used in a post on X (services/project-embed.js embedFor), which makes X's
+ * card a frame around its embed page, with the picture as the still before
+ * it plays and where X runs no players.
  */
-function previewTags(app, origin, { cover = true, player = false, imageSize = null, picture = null, canonical = null } = {}) {
+function previewTags(app, origin, { player = false, canonical = null } = {}) {
   // Where the page is listed: the platform's configured origin when the
   // caller has one (as landingTags), else the origin the pictures use.
   const home = ORIGIN_RE.test(String(canonical || '')) ? canonical : origin;
   const address = pageUrl(home, app.slug);
   const title = app.name || app.slug;
   const description = descriptionOf(app);
-  const own = picture && picture.path ? picture : null;
-  const wide = Boolean(own || cover);
-  const image = own ? `${origin}${own.path}`
-    : cover ? `${origin}${coverPath(app.slug)}` : (app.icon_url ? `${origin}${app.icon_url}` : null);
-  const playable = Boolean(player && image);
-  // A wide picture gets the large card and a square icon the small one, so
-  // no frame crops what it is given. `player` is X's frame around the embed
-  // page (request 6274) and stays wherever that page will answer.
-  const card = playable ? 'player' : (wide ? 'summary_large_image' : 'summary');
+  const image = `${origin}${coverPath(app.slug, coverVersion(app))}`;
+  // `player` is X's frame around the embed page (request 6274) and stays
+  // wherever that page will answer.
+  const card = player ? 'player' : 'summary_large_image';
   const tags = [
     '<meta property="og:type" content="website">',
     '<meta property="og:site_name" content="Homeroom">',
@@ -361,7 +233,7 @@ function previewTags(app, origin, { cover = true, player = false, imageSize = nu
     `<meta name="twitter:title" content="${escapeAttr(title)}">`,
     `<meta name="twitter:description" content="${escapeAttr(description)}">`,
   ];
-  if (playable) {
+  if (player) {
     tags.push(
       `<meta name="twitter:image" content="${escapeAttr(image)}">`,
       `<meta name="twitter:player" content="${escapeAttr(`${origin}${embed.embedPath(app.slug)}`)}">`,
@@ -369,16 +241,13 @@ function previewTags(app, origin, { cover = true, player = false, imageSize = nu
       `<meta name="twitter:player:height" content="${embed.PLAYER_HEIGHT}">`,
     );
   }
-  if (image) {
-    tags.push(`<meta property="og:image" content="${escapeAttr(image)}">`);
-    const kind = own ? own.type : (cover ? 'image/png' : null);
-    if (kind) tags.push(`<meta property="og:image:type" content="${escapeAttr(kind)}">`);
-    const size = own ? { width: own.width, height: own.height } : (cover ? { width: WIDTH, height: HEIGHT } : imageSize);
-    if (size && Number.isInteger(size.width) && Number.isInteger(size.height) && size.width > 0 && size.height > 0) {
-      tags.push(`<meta property="og:image:width" content="${size.width}">`, `<meta property="og:image:height" content="${size.height}">`);
-    }
-    tags.push(`<meta property="og:image:alt" content="${escapeAttr(`${title} on Homeroom`)}">`);
-  }
+  tags.push(
+    `<meta property="og:image" content="${escapeAttr(image)}">`,
+    '<meta property="og:image:type" content="image/jpeg">',
+    `<meta property="og:image:width" content="${WIDTH}">`,
+    `<meta property="og:image:height" content="${HEIGHT}">`,
+    `<meta property="og:image:alt" content="${escapeAttr(`${title} on Homeroom`)}">`,
+  );
   // A hidden record for a search engine: what the project is, where it is,
   // and the day it was made on Homeroom. Inline and same-origin: a data
   // block, never an outside script.
@@ -392,7 +261,7 @@ function previewTags(app, origin, { cover = true, player = false, imageSize = nu
   };
   const made = createdDay(app);
   if (made) data.dateCreated = made;
-  if (image) data.image = image;
+  data.image = image;
   data.isPartOf = { '@type': 'WebSite', name: 'Homeroom', url: root };
   data.publisher = { '@type': 'Organization', name: 'Homeroom', url: root };
   tags.push(`<script type="application/ld+json">${safeJson(data)}</script>`);
@@ -411,8 +280,10 @@ function previewTags(app, origin, { cover = true, player = false, imageSize = nu
  * address pass null and get neither. `origin` is where the pictures are
  * fetched from when there is no configured origin (the request's own, as a
  * project's cover uses); with neither, the tags carry words only.
+ * `records: false` leaves out the records that name the site, for a page
+ * that is not the front page (fallbackTags).
  */
-function landingTags({ origin = null, canonical = null } = {}) {
+function landingTags({ origin = null, canonical = null, records = true } = {}) {
   const own = ORIGIN_RE.test(String(canonical || '')) ? canonical : null;
   const base = own || (ORIGIN_RE.test(String(origin || '')) ? origin : null);
   const tags = [
@@ -444,6 +315,7 @@ function landingTags({ origin = null, canonical = null } = {}) {
     `<meta property="og:image:height" content="${LANDING_PICTURE.height}">`,
     `<meta property="og:image:alt" content="${escapeAttr(LANDING_PICTURE.alt)}">`,
   );
+  if (!records) return tags.join('\n');
   // The records a search engine reads for the site's name and who runs it:
   // the two a project's page already points at (isPartOf, publisher).
   const root = `${base}/`;
@@ -469,6 +341,19 @@ function landingTags({ origin = null, canonical = null } = {}) {
   };
   tags.push(`<script type="application/ld+json">${safeJson(data)}</script>`);
   return tags.join('\n');
+}
+
+/**
+ * The head tags for any page somebody with no session opens that has no
+ * card of its own (server.js's catch-all: a private or unknown project, a
+ * signed-in screen): the front page's title, description and picture, so a
+ * pasted link shows what Homeroom is rather than a bare word. No og:url, no
+ * canonical and no records: nothing names the page, which stays noindex, and
+ * nothing says what is behind it. `origin` is where the picture is fetched
+ * from (the request's own); without one, the tags carry words only.
+ */
+function fallbackTags({ origin = null } = {}) {
+  return landingTags({ origin, canonical: null, records: false });
 }
 
 /**
@@ -568,24 +453,25 @@ module.exports = {
   previewTags,
   withPreview,
   landingTags,
+  fallbackTags,
   withHead,
   projectContent,
   landingContent,
   withBody,
   LANDING_LINKS_MAX,
-  pictureSize,
-  sharePicture,
   LANDING_TITLE,
   LANDING_DESCRIPTION,
   LANDING_PICTURE,
+  LEGACY_LANDING_PATH,
   SHELL_DESCRIPTION_RE,
   createdDay,
-  coverPng,
-  canDrawCover,
+  coverJpeg,
+  iconPng,
   descriptionOf,
   colorFromPixels,
   swatchFor,
   coverPath,
+  coverVersion,
   pageUrl,
   WIDTH,
   HEIGHT,

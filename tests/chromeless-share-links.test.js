@@ -201,8 +201,11 @@ test('app.js validates the inner path (relative-only, attribute-safe, capped)', 
 test('app-view.js builds the iframe src via the URL API with origin check and token clobbering', () => {
   const src = read('public/js/app-view.js');
   assert.ok(src.includes('buildAppIframeSrc()'), 'shared builder exists');
-  assert.ok(src.includes("new URL(AppView.pendingInnerPath || '/', appUrl)"),
+  assert.ok(src.includes("new URL(AppView._innerPath(AppView.appData.slug) || '/', appUrl)"),
     'inner path composes against the app origin; no path → root (backward compat)');
+  // The chromeless stash first; else the page a one-shot Suggest link started
+  // this app on (#7881, tests/app-launch.test.js).
+  assert.match(src, /_innerPath\(slug\) \{\n\s+if \(AppView\.pendingInnerPath\) return AppView\.pendingInnerPath;/);
   assert.ok(src.includes('if (url.origin !== new URL(appUrl).origin) url = new URL(appUrl);'),
     'a path that escapes the app origin falls back to the root');
   assert.ok(src.includes("url.searchParams.set('token', token)"),
@@ -226,7 +229,11 @@ test('app-view.js builds the iframe src via the URL API with origin check and to
   // bridge (handToken) and only then, unanswered, points the frame at it.
   assert.ok(src.includes('const src = AppView.buildAppIframeSrc();')
     && src.includes('frame.handToken({ slug, src, token })')
-    && src.includes('frame.setSrc(src, { granted: AppView._grantedNow(), build: AppView.buildFor(slug) });'),
+    // #7881: pointed at it through _reloadSrc, which is the builder again
+    // (this route's inner path included) once a one-shot Suggest link's
+    // page, the first launch's alone, has been dropped.
+    && src.includes('frame.setSrc(AppView._reloadSrc(), { granted: AppView._grantedNow(), build: AppView.buildFor(slug) });')
+    && /_reloadSrc\(\) \{\n\s+if \(AppView\._linkStart && AppView\._linkStart\.launched\) AppView\._linkStart = null;\n\s+return AppView\.buildAppIframeSrc\(\);\n\s+\},/.test(src),
     'token refresh reuses the shared builder (#2219 added the grant set beside it, WP2 the build it loads)');
   assert.ok(!/\.src\s*=\s*(?!AppView\.buildAppIframeSrc)[^;\n]*token/.test(src),
     'no other code path assigns a token-bearing src to the app iframe');

@@ -186,6 +186,7 @@ async function newestDay(db) {
 module.exports = {
   loadChangelog,
   newestDay,
+  platformApp,
   cleanBefore,
   DAYS_PER_PAGE,
   DATES_DAYS,

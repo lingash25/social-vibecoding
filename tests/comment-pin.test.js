@@ -622,7 +622,9 @@ test('the picture is drawn ahead while the menu or the form is open, and opens a
   // in network idle until it timed out.
   assert.match(shortcut, /export function prepareComment\(\): void \{\s*if \(!suggestOpensComment\(\) \|\| onCaptureRoute\(\)\) return;\s*import\('\.\.\/comment-pin\/comment-pin'\)\s*\.then\(\(m\) => m\.prepareCommentView\(\)\)/,
     'only where the switch is on and this is not a capture route, and the mode\'s code loads with it');
-  assert.match(menu, /useEffect\(\(\) => \{\s*if \(open\) prepareComment\(\);\s*\}, \[open\]\);/);
+  // …unless a link opened the menu (#7881, tests/suggest-link.test.js): then
+  // not until the person presses something in it.
+  assert.match(menu, /useEffect\(\(\) => \{\s*if \(open && !byLink\) prepareComment\(\);\s*\}, \[open, byLink\]\);/);
   assert.match(form, /Feedback\._open\(opts \|\| \{\}\);[\s\S]*?prepareComment\(\);\s*\},/);
   // Drawn once the sheet has slid in, watched from the moment it starts, and
   // put up the moment the sheet has gone; otherwise drawn fresh, as before.

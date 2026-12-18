@@ -1287,6 +1287,16 @@ app.get('*', (req, res) => {
     // worker compares every cached asset against on this load.
     const indexPath = path.join(__dirname, 'public', 'index.html');
     applyShellDocumentHeaders(res, indexPath);
+    // Somebody with no session, a chat app unfurling a pasted link among
+    // them, gets the front page's card in the head: its title, words and
+    // picture, naming no address (routes/project-preview.js fallbackShell).
+    // A document that cannot be read goes out as the plain file.
+    if (!req.user) {
+      return projectPreviewRoutes.fallbackShell(req).then(
+        (page) => res.type('html').send(page),
+        () => res.sendFile(indexPath),
+      );
+    }
     res.sendFile(indexPath);
   } else {
     res.status(404).json({ error: 'Not found' });

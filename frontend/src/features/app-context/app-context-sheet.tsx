@@ -482,7 +482,7 @@ export function AppsSwitcherSheet({ sheet }: {
   sheet?: Pick<SheetResult, 'panelRef' | 'adopted' | 'scrimProps'>;
 } = {}): ReactNode {
   const t = useMessages('agent');
-  const { open, view, back } = useStoreState(appContextStore);
+  const { open, view, back, byLink } = useStoreState(appContextStore);
   // Held by the kit (a phone): its backdrop dims, and the web overlay stays down.
   const adopted = !!sheet?.adopted;
   // Everything this sheet says about the app comes from ONE store, published
@@ -758,9 +758,16 @@ export function AppsSwitcherSheet({ sheet }: {
   // page under the menu is still while it is open: the mode's picture of it is drawn now, once the sheet has slid in,
   // so the mode opens on it the moment the menu has gone
   // (../comment-pin/comment-pin.tsx `prepareCommentView`).
+  //
+  // NOT WHEN A LINK OPENED THE MENU (#7881, `byLink`): a link only opens
+  // things, and that picture is a capture of the page. It is drawn at the
+  // person's own first press in the menu instead (`ownPress`, on the sheet
+  // below); the mode draws its own when it opens with none ready, as it does
+  // from the C key.
   useEffect(() => {
-    if (open) prepareComment();
-  }, [open]);
+    if (open && !byLink) prepareComment();
+  }, [open, byLink]);
+  const ownPress = useCallback(() => appContextStore.set({ byLink: false }), []);
 
 
   return (
@@ -784,6 +791,7 @@ export function AppsSwitcherSheet({ sheet }: {
         aria-hidden={open ? undefined : 'true'}
         {...(open ? { 'data-open': '' } : {})}
         className="fixed z-50 flex flex-col dc-lift dc-lift-panel app-context-transition"
+        onPointerDownCapture={byLink ? ownPress : undefined}
       >
         {/* The Apps label's row. `pt-4 pb-1` is SECTION's own padding, applied
             here because the row holds two controls beside the label — so the

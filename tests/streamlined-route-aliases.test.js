@@ -57,7 +57,7 @@ test('restoreFromHash rewrites the aliases onto the dev vocabulary', () => {
 });
 
 test('the route applies the layout, and re-renders when only the layout moved', () => {
-  const fn = body("if (parts[0] === 'app' && parts[1]) {", 11600); // the route grew a line (audit N03 follow-up), then an item's address leaving for the Workshop (11 Dec 2026)
+  const fn = body("if (parts[0] === 'app' && parts[1]) {", 13000); // the route grew a line (audit N03 follow-up), then an item's address leaving for the Workshop (11 Dec 2026), then the Suggest link (#7881)
   // Set BEFORE the dispatch, so a cold entry paints the named layout on the
   // board's first frame instead of flashing the stored one.
   assert.match(fn, /AppView\._setViewMode\(boardView\)/,

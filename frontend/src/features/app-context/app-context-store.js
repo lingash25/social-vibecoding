@@ -42,4 +42,12 @@ export const appContextStore = createStore({
    * back disc: there is no menu behind it (audit D07). Reset with `view`.
    */
   back: 'menu',
+  /**
+   * A link opened the menu, not the person (#7881,
+   * app-context-controller.js `openFromLink`). Such a link only opens
+   * things, so what the menu gets ready for its own rows (comment mode's
+   * picture of the page, ./app-context-sheet.tsx) waits while this is true:
+   * until the person presses something in the menu. Reset with `view`.
+   */
+  byLink: false,
 });

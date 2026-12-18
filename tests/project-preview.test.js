@@ -1,8 +1,10 @@
 'use strict';
 // A shared public project's link preview (src/services/project-preview.js,
-// src/routes/project-preview.js): Share copies `/app/<slug>` for a public
-// project, and that page carries its name, what it is and a cover in its
-// head, so a pasted link no longer previews as the bare word "Homeroom".
+// src/services/link-picture.js, src/routes/project-preview.js): Share copies
+// `/app/<slug>` for a public project, and that page carries its name, what it
+// is and its picture in its head, so a pasted link no longer previews as the
+// bare word "Homeroom". Every other page a visitor with no session opens
+// carries the front page's card.
 //
 // Run with: node --test tests/project-preview.test.js
 
@@ -11,7 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
-const { PNG } = require('pngjs');
+const sharp = require('sharp');
 
 const preview = require('../src/services/project-preview');
 const { loadTsx } = require('./lib/render-tsx');
@@ -26,99 +28,53 @@ const APP = {
 const ldJson = (tags) => [...tags.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)];
 const ldData = (tags) => JSON.parse(ldJson(tags)[0][1]);
 
-const pixel = (png, x, y) => {
-  const o = (y * png.width + x) * 4;
-  return [png.data[o], png.data[o + 1], png.data[o + 2]];
-};
+// A picture in one colour, as a project's file would be.
+const solid = (width, height, background) => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
+async function pixels(jpeg) {
+  const { data, info } = await sharp(jpeg).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return (x, y) => [...data.subarray((y * info.width + x) * 3, (y * info.width + x) * 3 + 3)];
+}
+const near = ([r, g, b], [er, eg, eb], by = 40) => Math.abs(r - er) < by && Math.abs(g - eg) < by && Math.abs(b - eb) < by;
 
-test('the tags name the project, say what it is, and point at its page and its cover', () => {
+test('the tags name the project, say what it is, and point at its page and its picture', () => {
   const tags = preview.previewTags(APP, ORIGIN);
   assert.match(tags, /<meta property="og:title" content="Game Corner">/);
-  assert.match(tags, /<meta property="og:description" content="Classic games, fresh every day\. 87 members are making it together on Homeroom\.">/);
+  // No count: a pasted card is kept, and a count in it goes stale.
+  assert.match(tags, /<meta property="og:description" content="Classic games, fresh every day\. Made together on Homeroom\.">/);
   assert.match(tags, /<meta property="og:url" content="https:\/\/app\.example\/app\/game-corner">/);
-  assert.match(tags, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/apps\/game-corner\/cover\.png">/);
-  assert.match(tags, /<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">/);
+  assert.match(tags, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/apps\/game-corner\/cover\.jpg\?v=[0-9a-f]{10}">\n<meta property="og:image:type" content="image\/jpeg">\n<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">\n<meta property="og:image:alt" content="Game Corner on Homeroom">/);
   assert.match(tags, /<meta name="twitter:card" content="summary_large_image">/);
-  // A small count says nothing (the cards' minimum, guest-data MIN_MEMBERS).
   assert.equal(preview.descriptionOf({ ...APP, member_count: 3 }), 'Classic games, fresh every day. Made together on Homeroom.');
-  assert.equal(preview.descriptionOf({ ...APP, description: null, member_count: 30 }), '30 members are making it together on Homeroom.');
+  assert.equal(preview.descriptionOf({ ...APP, description: null, member_count: 300 }), 'Made together on Homeroom.');
+  assert.equal(preview.descriptionOf({ ...APP, description: 'Ends with a question?' }), 'Ends with a question? Made together on Homeroom.');
   // Words a project chose are attribute text, never markup.
   assert.match(preview.previewTags({ ...APP, name: 'A "quoted" <b>' }, ORIGIN), /content="A &quot;quoted&quot; &lt;b&gt;"/);
-  // An icon the server cannot draw: the icon itself, as a small card.
-  const small = preview.previewTags({ ...APP, icon_url: '/app-icons/abc' }, ORIGIN, { cover: false });
-  assert.match(small, /<meta name="twitter:card" content="summary">/);
-  assert.match(small, /<meta property="og:image" content="https:\/\/app\.example\/app-icons\/abc">/);
-  assert.doesNotMatch(small, /og:image:width/);
-  // Its size is said when the server could read it off the icon's bytes.
-  const sized = preview.previewTags({ ...APP, icon_url: '/app-icons/abc' }, ORIGIN, { cover: false, imageSize: { width: 512, height: 512 } });
-  assert.match(sized, /<meta property="og:image:width" content="512">\n<meta property="og:image:height" content="512">/);
-  // In a post on X a playable project stays a player card (request 6274), whatever its picture.
-  assert.match(preview.previewTags(APP, ORIGIN, { player: true }), /<meta name="twitter:card" content="player">/);
-});
-
-test('a project with a wide card picture shares that picture, with its real size and kind, on a large card', () => {
-  const ID = 'a'.repeat(32);
-  const withArt = { ...APP, illustration_url: `/app-illustrations/${ID}` };
-  const png = (width, height) => ({ contentType: 'image/png', data: PNG.sync.write(new PNG({ width, height })) });
-  // Only the header is needed: the route reads the file's first bytes.
-  const wide = preview.sharePicture(withArt, { contentType: 'image/png', data: png(1600, 900).data.subarray(0, 64) });
-  assert.deepEqual(wide, { path: `/app-illustrations/${ID}`, width: 1600, height: 900, type: 'image/png' });
-  // Not wide, too small, unreadable, a kind no chat app draws, or no picture: the cover or the icon, as before.
-  assert.equal(preview.sharePicture(withArt, png(1024, 1024)), null, 'a square picture');
-  assert.equal(preview.sharePicture(withArt, png(900, 1600)), null, 'a tall picture');
-  assert.equal(preview.sharePicture(withArt, png(480, 270)), null, 'too small for a large card');
-  assert.equal(preview.sharePicture(withArt, { contentType: 'image/png', data: Buffer.alloc(64) }), null);
-  assert.equal(preview.sharePicture(withArt, { contentType: 'image/svg+xml', data: png(1600, 900).data }), null);
-  assert.equal(preview.sharePicture(withArt, null), null);
-  assert.equal(preview.sharePicture(APP, png(1600, 900)), null);
-  assert.equal(preview.sharePicture({ ...APP, illustration_url: 'https://elsewhere.example/x.png' }, png(1600, 900)), null);
-
-  const tags = preview.previewTags(withArt, ORIGIN, { cover: true, picture: wide });
-  assert.match(tags, new RegExp(`<meta property="og:image" content="https://app\\.example/app-illustrations/${ID}">\n`
-    + '<meta property="og:image:type" content="image/png">\n'
-    + '<meta property="og:image:width" content="1600">\n<meta property="og:image:height" content="900">\n'
-    + '<meta property="og:image:alt" content="Game Corner on Homeroom">'));
-  assert.doesNotMatch(tags, /cover\.png/);
-  assert.match(tags, /<meta name="twitter:card" content="summary_large_image">/);
-  assert.equal(ldData(tags).image, `https://app.example/app-illustrations/${ID}`);
-  // An icon the server cannot draw no longer decides the card: the wide picture does.
-  const jpegIcon = preview.previewTags({ ...withArt, icon_emoji: null, icon_url: '/app-icons/abc' }, ORIGIN,
-    { cover: false, imageSize: { width: 512, height: 512 }, picture: wide });
-  assert.match(jpegIcon, /<meta name="twitter:card" content="summary_large_image">/);
-  assert.match(jpegIcon, /og:image:width" content="1600"/);
-  assert.doesNotMatch(jpegIcon, /app-icons|content="512"/);
-  // A project X can play keeps its player, with the wide picture as its still.
-  const played = preview.previewTags(withArt, ORIGIN, { player: true, picture: wide });
-  assert.match(played, /<meta name="twitter:card" content="player">/);
-  assert.match(played, new RegExp(`<meta name="twitter:image" content="https://app\\.example/app-illustrations/${ID}">`));
-  // The drawn cover says its kind too; an icon's kind is not known here and is not guessed.
-  assert.match(preview.previewTags(APP, ORIGIN), /cover\.png">\n<meta property="og:image:type" content="image\/png">\n<meta property="og:image:width" content="1200">/);
-  assert.doesNotMatch(preview.previewTags({ ...APP, icon_url: '/app-icons/abc' }, ORIGIN, { cover: false }), /og:image:type/);
-});
-
-test('a picture\'s size is read from its first bytes: PNG, JPEG, GIF and WebP', () => {
-  const png = new PNG({ width: 48, height: 32 });
-  assert.deepEqual(preview.pictureSize(PNG.sync.write(png)), { width: 48, height: 32 });
-  const gif = Buffer.alloc(32); gif.write('GIF89a', 'latin1'); gif.writeUInt16LE(300, 6); gif.writeUInt16LE(200, 8);
-  assert.deepEqual(preview.pictureSize(gif), { width: 300, height: 200 });
-  // A JPEG: start of image, one application segment to step over, then the frame header.
-  const jpeg = Buffer.concat([
-    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), Buffer.alloc(14),
-    Buffer.from([0xff, 0xc2, 0x00, 0x11, 0x08, 0x02, 0x00, 0x01, 0x80]), Buffer.alloc(16),
-  ]);
-  assert.deepEqual(preview.pictureSize(jpeg), { width: 384, height: 512 });
-  // The brand's own files: a lossy WebP and a WebP with alpha.
-  const brand = (f) => fs.readFileSync(path.join(__dirname, '..', 'public', 'brand', f));
-  assert.deepEqual(preview.pictureSize(brand('sky.webp')), { width: 1920, height: 1080 });
-  assert.deepEqual(preview.pictureSize(brand('landing-communities.webp')), { width: 1060, height: 656 });
-  for (const bad of [null, 'text', Buffer.alloc(0), Buffer.alloc(64), Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')]) {
-    assert.equal(preview.pictureSize(bad), null);
+  // Every project's picture is drawn, whatever its icon is: always the large card.
+  for (const app of [{ ...APP, icon_url: '/app-icons/abc', icon_emoji: null }, { ...APP, icon_url: null, icon_emoji: null }]) {
+    assert.match(preview.previewTags(app, ORIGIN), /<meta name="twitter:card" content="summary_large_image">/);
   }
+  // In a post on X a playable project stays a player card (request 6274), with its picture as the still.
+  const played = preview.previewTags(APP, ORIGIN, { player: true });
+  assert.match(played, /<meta name="twitter:card" content="player">/);
+  assert.match(played, /<meta name="twitter:image" content="https:\/\/app\.example\/api\/public\/apps\/game-corner\/cover\.jpg\?v=/);
+});
+
+test('the picture\'s address changes with what it is drawn from, so a chat app fetches the new one', () => {
+  const ID = 'a'.repeat(32);
+  const version = preview.coverVersion(APP);
+  assert.match(version, /^[0-9a-f]{10}$/);
+  assert.equal(preview.coverVersion({ ...APP, description: 'Other words', member_count: 3 }), version, 'words that are not drawn');
+  for (const changed of [{ name: 'Games' }, { icon_emoji: '🎲' }, { icon_url: '/app-icons/x' }, { icon_color: '#000000' }, { illustration_url: `/app-illustrations/${ID}` }]) {
+    assert.notEqual(preview.coverVersion({ ...APP, ...changed }), version, Object.keys(changed)[0]);
+  }
+  assert.equal(preview.coverPath('game-corner', version), `/api/public/apps/game-corner/cover.jpg?v=${version}`);
+  assert.equal(preview.coverPath('game-corner'), '/api/public/apps/game-corner/cover.jpg');
 });
 
 test('the front page, signed out: a title that says what Homeroom is, a picture, its one address, and who it is', () => {
   const tags = preview.landingTags({ origin: 'https://forged.example', canonical: ORIGIN });
-  assert.equal(preview.LANDING_TITLE, 'Homeroom: make apps together, one vote at a time');
+  assert.equal(preview.LANDING_TITLE, 'Homeroom: apps the internet builds together');
+  assert.equal(preview.LANDING_DESCRIPTION, 'Use an app, suggest a change, and vote on what ships. Every app has a community behind it, and you can join in.');
   // The description is the shell's own sentence, word for word.
   assert.ok(read('frontend/src/head.html').includes(`<meta name="description" content="${preview.LANDING_DESCRIPTION}">`));
   for (const tag of [
@@ -131,9 +87,9 @@ test('the front page, signed out: a title that says what Homeroom is, a picture,
     `<meta name="description" content="${preview.LANDING_DESCRIPTION}">`,
     '<meta name="twitter:card" content="summary_large_image">',
     `<meta name="twitter:title" content="${preview.LANDING_TITLE}">`,
-    '<meta name="twitter:image" content="https://app.example/api/public/link-preview.png">',
-    '<meta property="og:image" content="https://app.example/api/public/link-preview.png">',
-    '<meta property="og:image:type" content="image/png">',
+    '<meta name="twitter:image" content="https://app.example/api/public/link-preview.jpg">',
+    '<meta property="og:image" content="https://app.example/api/public/link-preview.jpg">',
+    '<meta property="og:image:type" content="image/jpeg">',
     '<meta property="og:image:width" content="1200">',
     '<meta property="og:image:height" content="630">',
   ]) assert.ok(tags.includes(tag), tag);
@@ -158,7 +114,7 @@ test('the front page, signed out: a title that says what Homeroom is, a picture,
   // no og:url; the picture comes from where the page was asked for.
   const staging = preview.landingTags({ origin: 'https://pr-1.example', canonical: null });
   assert.doesNotMatch(staging, /rel="canonical"|og:url/);
-  assert.match(staging, /<meta property="og:image" content="https:\/\/pr-1\.example\/api\/public\/link-preview\.png">/);
+  assert.match(staging, /<meta property="og:image" content="https:\/\/pr-1\.example\/api\/public\/link-preview\.jpg">/);
   // A value that is not an origin is never written into the page.
   const odd = preview.landingTags({ origin: 'javascript:alert(1)', canonical: 'https://app.example/"><script>' });
   assert.doesNotMatch(odd, /rel="canonical"|og:url|og:image|ld\+json|alert/);
@@ -169,17 +125,68 @@ test('the front page, signed out: a title that says what Homeroom is, a picture,
     + `  <meta name="description" content="${preview.LANDING_DESCRIPTION}">\n`
     + '</head>\n<body></body>\n</html>';
   const out = preview.withHead(html, tags, preview.LANDING_TITLE);
-  assert.match(out, /<title>Homeroom: make apps together, one vote at a time<\/title>/);
+  assert.match(out, /<title>Homeroom: apps the internet builds together<\/title>/);
   assert.equal((out.match(/<title>/g) || []).length, 1);
   assert.equal((out.match(/name="description"/g) || []).length, 1);
   assert.equal((out.match(/rel="canonical"/g) || []).length, 1);
   assert.ok(out.indexOf('ld+json') < out.indexOf('</head>'));
 });
 
+test('every other page somebody with no session opens shows the front page\'s card, naming no address', () => {
+  const tags = preview.fallbackTags({ origin: 'https://pr-1.example' });
+  for (const tag of [
+    `<meta property="og:title" content="${preview.LANDING_TITLE}">`,
+    `<meta property="og:description" content="${preview.LANDING_DESCRIPTION}">`,
+    `<meta name="description" content="${preview.LANDING_DESCRIPTION}">`,
+    '<meta name="twitter:card" content="summary_large_image">',
+    '<meta property="og:image" content="https://pr-1.example/api/public/link-preview.jpg">',
+    '<meta property="og:image:type" content="image/jpeg">',
+    '<meta property="og:image:width" content="1200">',
+  ]) assert.ok(tags.includes(tag), tag);
+  // Nothing names the page or says what is behind it: no address, no records.
+  assert.doesNotMatch(tags, /og:url|rel="canonical"|ld\+json/);
+  // No origin to fetch the picture from: words only.
+  const bare = preview.fallbackTags({ origin: null });
+  assert.doesNotMatch(bare, /og:image/);
+  assert.match(bare, /<meta name="twitter:card" content="summary">/);
+  // In the shell: the shell's own title, one description.
+  const html = '<html>\n<head>\n<title>Homeroom</title>\n'
+    + `  <meta name="description" content="${preview.LANDING_DESCRIPTION}">\n`
+    + '</head>\n<body></body>\n</html>';
+  const out = preview.withHead(html, tags, 'Homeroom');
+  assert.match(out, /<title>Homeroom<\/title>/);
+  assert.equal((out.match(/name="description"/g) || []).length, 1);
+});
+
+test('the catch-all\'s document for somebody with no session: the shell, with the front page\'s card and its own title', async (t) => {
+  if (!fs.existsSync(path.join(__dirname, '..', 'public', 'index.html'))) { t.skip('no built shell'); return; }
+  const { fallbackShell } = require('../src/routes/project-preview');
+  const html = await fallbackShell({ protocol: 'http', headers: { host: 'pr-1.example' } });
+  assert.match(html, /<title>Homeroom<\/title>/);
+  assert.match(html, /<meta property="og:image" content="http:\/\/pr-1\.example\/api\/public\/link-preview\.jpg">/);
+  assert.match(html, new RegExp(`<meta property="og:title" content="${preview.LANDING_TITLE}">`));
+  assert.equal((html.match(/name="description"/g) || []).length, 1);
+  assert.doesNotMatch(html, /og:url|rel="canonical"|ld\+json/);
+  assert.ok(html.indexOf('og:image') < html.indexOf('</head>'));
+  // The rest of the document is the shell's, byte for byte.
+  const shell = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  assert.ok(html.endsWith(shell.slice(shell.indexOf('</head>'))));
+});
+
+test('server.js answers anybody with no session at the catch-all with the front page\'s card, and members with the plain file', () => {
+  const server = read('server.js');
+  const at = server.indexOf("app.get('*', (req, res)");
+  const handler = server.slice(at, server.indexOf('\n});', at));
+  assert.match(handler, /if \(!req\.user\) \{\n\s+return projectPreviewRoutes\.fallbackShell\(req\)\.then\(/);
+  assert.match(handler, /\(\) => res\.sendFile\(indexPath\),/, 'a document it cannot read goes out plain');
+  // Its noindex header is set first, and stays.
+  assert.ok(handler.indexOf("res.setHeader('X-Robots-Tag', robots)") < handler.indexOf('fallbackShell'));
+});
+
 test('a reader with no JavaScript gets the page in words: one heading, escaped, in a noscript block at the end of the body', () => {
   // A public project: its name, the sentence its description tag carries, its address.
   const project = preview.projectContent(APP);
-  assert.match(project, /^<noscript><h1>Game Corner<\/h1><p>Classic games, fresh every day\. 87 members are making it together on Homeroom\.<\/p>/);
+  assert.match(project, /^<noscript><h1>Game Corner<\/h1><p>Classic games, fresh every day\. Made together on Homeroom\.<\/p>/);
   assert.match(project, /<a href="\/app\/game-corner">Open Game Corner<\/a>/);
   assert.match(project, /<\/noscript>$/);
   assert.ok(project.includes(`<p>${preview.descriptionOf(APP)}</p>`), 'the words are the head\'s own');
@@ -235,10 +242,10 @@ test('GET /: signed out, the shell carries the front page\'s tags; its address i
       assert.equal(page.headers.get('link'), '<https://app.example/>; rel="canonical"');
       assert.equal(page.headers.get('x-robots-tag'), null);
       const html = await page.text();
-      assert.match(html, /<title>Homeroom: make apps together, one vote at a time<\/title>/);
+      assert.match(html, /<title>Homeroom: apps the internet builds together<\/title>/);
       assert.match(html, /<link rel="canonical" href="https:\/\/app\.example\/">/);
       assert.match(html, /<meta property="og:url" content="https:\/\/app\.example\/">/);
-      assert.match(html, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/link-preview\.png">/);
+      assert.match(html, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/link-preview\.jpg">/);
       assert.doesNotMatch(html, /forged\.example/);
       assert.equal((html.match(/name="description"/g) || []).length, 1);
       assert.equal((html.match(/<title>/g) || []).length, 1);
@@ -248,7 +255,7 @@ test('GET /: signed out, the shell carries the front page\'s tags; its address i
       const words = html.match(/<noscript>[\s\S]*?<\/noscript>/g) || [];
       assert.equal(words.length, 1);
       assert.ok(html.endsWith(`${words[0]}</body>\n</html>\n`), 'the last thing in the body');
-      assert.match(words[0], /<h1>Homeroom: make apps together, one vote at a time<\/h1>/);
+      assert.match(words[0], /<h1>Homeroom: apps the internet builds together<\/h1>/);
       assert.match(words[0], /<li><a href="\/app\/game-corner">Game Corner<\/a><\/li>/);
       assert.doesNotMatch(words[0], /echo-diagnostic|forged\.example/);
       assert.equal((html.match(/<h1[\s>]/g) || []).length, 1, 'the page\'s one top-level heading');
@@ -260,7 +267,7 @@ test('GET /: signed out, the shell carries the front page\'s tags; its address i
       assert.equal(staged.headers.get('link'), null);
       const stagedHtml = await staged.text();
       assert.doesNotMatch(stagedHtml, /rel="canonical"|og:url/);
-      assert.match(stagedHtml, /<meta property="og:title" content="Homeroom: make apps together, one vote at a time">/);
+      assert.match(stagedHtml, /<meta property="og:title" content="Homeroom: apps the internet builds together">/);
     } finally { await srv.close(); }
     delete process.env.USERNODE_ENV;
     const member = await startServer({ user: { id: 1 } });
@@ -283,10 +290,10 @@ test('the page tells a search engine what the project is, and the day it was mad
   assert.equal(data['@context'], 'https://schema.org');
   assert.equal(data['@type'], 'WebApplication');
   assert.equal(data.name, 'Game Corner');
-  assert.equal(data.description, 'Classic games, fresh every day. 87 members are making it together on Homeroom.');
+  assert.equal(data.description, 'Classic games, fresh every day. Made together on Homeroom.');
   assert.equal(data.url, preview.pageUrl(ORIGIN, 'game-corner'));
   assert.equal(data.dateCreated, '2026-10-03');
-  assert.equal(data.image, 'https://app.example/api/public/apps/game-corner/cover.png');
+  assert.equal(data.image, `https://app.example/api/public/apps/game-corner/cover.jpg?v=${preview.coverVersion(APP)}`);
   assert.deepEqual(data.isPartOf, { '@type': 'WebSite', name: 'Homeroom', url: 'https://app.example/' });
   assert.deepEqual(data.publisher, { '@type': 'Organization', name: 'Homeroom', url: 'https://app.example/' });
 
@@ -294,9 +301,9 @@ test('the page tells a search engine what the project is, and the day it was mad
   const noDate = ldData(preview.previewTags({ ...APP, created_at: 'not a date' }, ORIGIN));
   assert.equal('dateCreated' in noDate, false);
   assert.equal(noDate.name, 'Game Corner');
-  // No picture: no image.
-  const noImage = ldData(preview.previewTags({ ...APP, icon_url: null, icon_emoji: null }, ORIGIN, { cover: false }));
-  assert.equal('image' in noImage, false);
+  // No icon and no picture: still the drawn card, on the project's colour.
+  const plain = ldData(preview.previewTags({ ...APP, icon_url: null, icon_emoji: null }, ORIGIN));
+  assert.match(plain.image, /\/cover\.jpg\?v=/);
 
   // A name that tries to close the data block stays inside it.
   const evil = preview.previewTags({ ...APP, name: 'x</script><script>alert(1)</script>' }, ORIGIN);
@@ -306,37 +313,57 @@ test('the page tells a search engine what the project is, and the day it was mad
 
 test('the project page has one description: the shell’s is taken out, the project’s goes in', () => {
   const html = '<html>\n<head>\n<title>Homeroom</title>\n'
-    + '  <meta name="description" content="Homeroom is where people make apps together: suggest a change, vote on it, and see it go live.">\n'
+    + `  <meta name="description" content="${preview.LANDING_DESCRIPTION}">\n`
     + '</head>\n<body></body>\n</html>';
   const out = preview.withPreview(html, preview.previewTags(APP, ORIGIN), 'Game Corner');
   assert.equal((out.match(/name="description"/g) || []).length, 1);
-  assert.doesNotMatch(out, /is where people make apps together/);
-  assert.match(out, /<meta name="description" content="Classic games, fresh every day\. 87 members are making it together on Homeroom\.">/);
+  assert.doesNotMatch(out, /community behind it/);
+  assert.match(out, /<meta name="description" content="Classic games, fresh every day\. Made together on Homeroom\.">/);
 
   // An older document without the shell line still gets the project's.
   const old = preview.withPreview('<html><head><title>Homeroom</title></head></html>', preview.previewTags(APP, ORIGIN), 'Game Corner');
   assert.equal((old.match(/name="description"/g) || []).length, 1);
 });
 
-test('the cover: the project\'s colour, its icon on a rounded tile in the middle, 1200 by 630', () => {
-  const png = PNG.sync.read(preview.coverPng(APP, null));
-  assert.deepEqual([png.width, png.height], [1200, 630]);
-  assert.deepEqual(pixel(png, 5, 5), [0x2e, 0x66, 0x60], 'the set colour');
-  // The tile is white where the emoji is not, and rounded at its corners.
-  assert.deepEqual(pixel(png, 600 - 140, 315 - 100), [255, 255, 255]);
-  assert.deepEqual(pixel(png, 450 + 1, 165 + 1), [0x2e, 0x66, 0x60], 'outside the rounded corner');
-  // A PNG icon with no colour set lends its own.
-  const icon = new PNG({ width: 64, height: 64 });
-  for (let i = 0; i < icon.data.length; i += 4) { icon.data[i] = 200; icon.data[i + 1] = 40; icon.data[i + 2] = 40; icon.data[i + 3] = 255; }
-  const red = PNG.sync.read(preview.coverPng({ ...APP, icon_emoji: null, icon_color: null, icon_url: '/app-icons/x' },
-    { contentType: 'image/png', data: PNG.sync.write(icon) }));
-  assert.deepEqual(pixel(red, 5, 5), [200, 40, 40]);
-  assert.deepEqual(pixel(red, 600, 315), [200, 40, 40]);
-  // A JPEG cannot be drawn here: no cover, and the link shows the icon.
-  const jpeg = { contentType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff]) };
-  const noEmoji = { ...APP, icon_emoji: null, icon_url: '/app-icons/x' };
-  assert.equal(preview.coverPng(noEmoji, jpeg), null);
-  assert.equal(preview.canDrawCover(noEmoji, jpeg), false);
+test('the cover: the picture fills the card, a squarer one is kept whole; with none, the icon on the project\'s colour', async () => {
+  const card = async (jpeg) => {
+    const { format, width, height } = await sharp(jpeg).metadata();
+    assert.deepEqual([format, width, height], ['jpeg', 1200, 630]);
+    return pixels(jpeg);
+  };
+  const BLUE = [0x20, 0x50, 0xc0];
+  const icon = { contentType: 'image/png', data: await solid(64, 64, '#c03030') };
+  // A wide picture covers the card, edge to edge, with a dark band along the bottom.
+  const wide = await card(await preview.coverJpeg(APP, { icon, picture: { contentType: 'image/png', data: await solid(1600, 900, '#2050c0') } }));
+  assert.ok(near(wide(5, 5), BLUE) && near(wide(1194, 5), BLUE), `edge to edge: ${wide(5, 5)} ${wide(1194, 5)}`);
+  assert.ok(wide(600, 620).reduce((a, b) => a + b) < wide(600, 5).reduce((a, b) => a + b) / 2, 'the band under the words');
+  // Its icon sits on the band at the bottom left.
+  assert.ok(near(wide(72 + 4 + 48, 630 - 56 - 96 - 8 + 4 + 48), [0xc0, 0x30, 0x30]), 'the icon');
+  // A square picture is kept whole: its top row is not cut off, and its
+  // sides are its own edge colours, not another colour or a stretched copy.
+  const square = await sharp({ create: { width: 1024, height: 1024, channels: 3, background: '#2050c0' } })
+    .composite([{ input: await solid(1024, 40, '#e02020'), left: 0, top: 0 }]).png().toBuffer();
+  const whole = await card(await preview.coverJpeg(APP, { icon, picture: { contentType: 'image/png', data: square } }));
+  assert.ok(near(whole(600, 6), [0xe0, 0x20, 0x20]), `the top row is there: ${whole(600, 6)}`);
+  assert.ok(near(whole(5, 200), BLUE, 50) && near(whole(1194, 200), BLUE, 50), `the sides: ${whole(5, 200)} ${whole(1194, 200)}`);
+  // A picture that cannot be read, or none: the icon, large, on the project's colour.
+  for (const picture of [null, { contentType: 'image/png', data: Buffer.from('nope') }, { contentType: 'image/svg+xml', data: square }]) {
+    const plain = await card(await preview.coverJpeg(APP, { picture }));
+    assert.ok(near(plain(5, 5), [0x2e, 0x66, 0x60], 12), `the set colour: ${plain(5, 5)}`);
+    assert.ok(near(plain(600, 100), [255, 255, 255], 20), `the emoji's white tile: ${plain(600, 100)}`);
+  }
+  // An icon file with no colour set lends its own, PNG or JPEG alike.
+  const own = { ...APP, icon_emoji: null, icon_color: null, icon_url: '/app-icons/x' };
+  const jpegIcon = { contentType: 'image/jpeg', data: await sharp(icon.data).jpeg().toBuffer() };
+  for (const file of [icon, jpegIcon]) {
+    const red = await card(await preview.coverJpeg(own, { icon: file }));
+    assert.ok(near(red(5, 5), [0xc0, 0x30, 0x30], 20), `${file.contentType}: ${red(5, 5)}`);
+  }
+  // An SVG is never drawn: the graphite, and no icon.
+  const svg = { contentType: 'image/svg+xml', data: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red"/></svg>') };
+  assert.equal(await preview.iconPng(own, svg), null);
+  const graphite = await card(await preview.coverJpeg(own, { icon: svg }));
+  assert.ok(near(graphite(5, 5), [0x2a, 0x2e, 0x34], 12) && near(graphite(600, 200), [0x2a, 0x2e, 0x34], 12));
   // No icon at all: the name's swatch, as the client picks it.
   const { swatchFor } = loadTsx('frontend/src/lib/community-color.ts');
   assert.equal(preview.swatchFor('game-corner'), swatchFor('game-corner'));
@@ -344,6 +371,7 @@ test('the cover: the project\'s colour, its icon on a rounded tile in the middle
 
 // The routes, against a database that knows one public project, and one more with a card picture.
 const PICTURE_ID = 'b'.repeat(32);
+const illustrationReads = [];
 function fakePool() {
   return {
     async query(sql, params = []) {
@@ -352,11 +380,10 @@ function fakePool() {
       if (/FROM apps WHERE self_hosted = TRUE ORDER BY id LIMIT 1/.test(s)) return { rows: [{ id: 9, slug: 'usernode-self' }] };
       if (/SELECT to_char\(MAX\(\(cs\.live_at AT TIME ZONE 'UTC'\)::date\)/.test(s)) return { rows: [{ day: '2026-12-03' }] };
       if (/SELECT 1 FROM apps WHERE slug = \$1/.test(s)) return { rows: ['game-corner', 'picture-club'].includes(params[0]) ? [{}] : [] };
-      // A card picture's header: asked for by id, and never the whole file.
+      // A card picture, asked for by id when its cover is drawn.
       if (/FROM app_illustrations WHERE id = \$1/.test(s)) {
-        assert.match(s, /substring\(data FROM 1 FOR \$2\) AS head/);
-        const file = PNG.sync.write(new PNG({ width: 1600, height: 900 }));
-        return { rows: params[0] === PICTURE_ID ? [{ content_type: 'image/png', head: file.subarray(0, params[1]) }] : [] };
+        illustrationReads.push(params[0]);
+        return { rows: params[0] === PICTURE_ID ? [{ content_type: 'image/png', data: await solid(1600, 900, '#2050c0') }] : [] };
       }
       if (/FROM apps a/.test(s) && /last_deploy_at DESC NULLS LAST/.test(s)) {
         const game = {
@@ -372,7 +399,7 @@ function fakePool() {
           last_merged_at: null, created_at: '2026-05-01T00:00:00.000Z',
         };
         if (params[1] == null) return { rows: [game, idle] };
-        // A project whose group chose a wide picture for its card.
+        // A project whose group chose a picture for its card.
         if (params[1] === 'picture-club') {
           return { rows: [{ ...game, id: 9, name: 'Picture Club', slug: 'picture-club', illustration_id: PICTURE_ID }] };
         }
@@ -415,29 +442,36 @@ test('GET /app/<slug>: a public project\'s page carries its preview; anything el
     assert.equal(page.status, 200);
     const html = await page.text();
     assert.match(html, /<title>Game Corner · Homeroom<\/title>/);
-    assert.match(html, /<meta property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/public\/apps\/game-corner\/cover\.png">/);
+    assert.match(html, /<meta property="og:image" content="http:\/\/127\.0\.0\.1:\d+\/api\/public\/apps\/game-corner\/cover\.jpg\?v=[0-9a-f]{10}">/);
     assert.match(html, /<link rel="canonical" href="http:\/\/127\.0\.0\.1:\d+\/app\/game-corner">/);
     assert.ok(html.indexOf('og:title') < html.indexOf('</head>'));
     // The page in words, for a reader with no JavaScript.
     const words = html.match(/<noscript>[\s\S]*?<\/noscript>/g) || [];
     assert.equal(words.length, 1);
     assert.ok(html.endsWith(`${words[0]}</body>\n</html>\n`), 'the last thing in the body');
-    assert.match(words[0], /<h1>Game Corner<\/h1><p>Classic games, fresh every day\. 87 members are making it together on Homeroom\.<\/p>/);
+    assert.match(words[0], /<h1>Game Corner<\/h1><p>Classic games, fresh every day\. Made together on Homeroom\.<\/p>/);
     assert.match(words[0], /<a href="\/app\/game-corner">Open Game Corner<\/a>/);
     assert.equal((html.match(/<h1[\s>]/g) || []).length, 1, 'the page\'s one top-level heading');
     const secret = await fetch(`${srv.base}/app/secret-thing`, { headers: { accept: 'text/html' } });
     assert.equal(await secret.text(), 'catch-all', 'nothing said about a project that is not public');
-    const cover = await fetch(`${srv.base}/api/public/apps/game-corner/cover.png`);
-    assert.equal(cover.headers.get('content-type'), 'image/png');
-    const png = PNG.sync.read(Buffer.from(await cover.arrayBuffer()));
-    assert.deepEqual([png.width, png.height], [1200, 630]);
-    assert.equal((await fetch(`${srv.base}/api/public/apps/secret-thing/cover.png`)).status, 404);
-    // A project with a wide card picture: that picture, its real size, a large card.
+    assert.match(html, /<meta property="og:image:type" content="image\/jpeg">/);
+    assert.equal(illustrationReads.length, 0, 'a page names its picture without reading it');
+    for (const address of ['/api/public/apps/game-corner/cover.jpg?v=x', '/api/public/apps/game-corner/cover.png']) {
+      const cover = await fetch(`${srv.base}${address}`);
+      assert.equal(cover.headers.get('content-type'), 'image/jpeg', address);
+      const { format, width, height } = await sharp(Buffer.from(await cover.arrayBuffer())).metadata();
+      assert.deepEqual([format, width, height], ['jpeg', 1200, 630], address);
+    }
+    assert.equal((await fetch(`${srv.base}/api/public/apps/secret-thing/cover.jpg`)).status, 404);
+    // A project whose group chose a picture for its card: its page names the
+    // drawn card, and the card is that picture.
     const club = await (await fetch(`${srv.base}/app/picture-club`, { headers: { accept: 'text/html' } })).text();
-    assert.match(club, new RegExp(`<meta property="og:image" content="http://127\\.0\\.0\\.1:\\d+/app-illustrations/${PICTURE_ID}">`));
-    assert.match(club, /<meta property="og:image:width" content="1600">\n<meta property="og:image:height" content="900">/);
-    assert.match(club, /<meta name="twitter:card" content="summary_large_image">/);
-    assert.doesNotMatch(html, /app-illustrations/, 'a project with no card picture keeps its cover');
+    const image = club.match(/<meta property="og:image" content="http:\/\/127\.0\.0\.1:\d+(\/api\/public\/apps\/picture-club\/cover\.jpg\?v=[0-9a-f]{10})">/);
+    assert.ok(image, 'the drawn card');
+    assert.doesNotMatch(club, /og:image" content="[^"]*app-illustrations/);
+    const drawn = await pixels(Buffer.from(await (await fetch(`${srv.base}${image[1]}`)).arrayBuffer()));
+    assert.ok(near(drawn(600, 5), [0x20, 0x50, 0xc0]), `the picture fills it: ${drawn(600, 5)}`);
+    assert.deepEqual(illustrationReads, [PICTURE_ID]);
   } finally { await srv.close(); }
   const member = await startServer({ user: { id: 1 } });
   try {
@@ -594,7 +628,7 @@ test('the page about private communities has its own title, description and one 
   }
 
   const shell = '<html><head><title>Homeroom</title>\n'
-    + '  <meta name="description" content="Homeroom is where people make apps together: suggest a change, vote on it, and see it go live.">\n'
+    + `  <meta name="description" content="${preview.LANDING_DESCRIPTION}">\n`
     + '</head><body></body></html>';
   const html = communities.withCommunitiesHead(shell, ORIGIN);
   assert.match(html, /<title>An app for your group, made by your group · Homeroom<\/title>/);

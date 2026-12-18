@@ -117,7 +117,8 @@ test('closing resets the pane, by any route', () => {
   // without passing through the controller at all, and a sheet that reopens
   // on the pane you left is a sheet that ignores what you asked for.
   assert.match(CONTROLLER, /appContextStore\.subscribe\(\(\) => \{/);
-  assert.match(CONTROLLER, /if \(wasOpen && !open\) appContextStore\.set\(\{ view: 'menu', back: 'menu' \}\);/);
+  // …and what marked the opening as a link's (#7881, tests/suggest-link.test.js).
+  assert.match(CONTROLLER, /if \(wasOpen && !open\) appContextStore\.set\(\{ view: 'menu', back: 'menu', byLink: false \}\);/);
   assert.doesNotMatch(CONTROLLER, /AppContext\.close = /,
     'close() is not wrapped — that would miss the kit\'s own dismissal');
 });

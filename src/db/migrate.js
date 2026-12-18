@@ -254,6 +254,10 @@ const STAGING_SEEDS = Object.freeze([
   // take part in, with a vote waiting that the capture member can see and
   // cannot cast. Obviously fake, staging only.
   stagingSeed('seedStagingCollabOnlyVote', async (pool, config) => { await seedStagingCollabOnlyVote(pool); }),
+  // The link cards' shots: a public project with an icon, a square card
+  // picture and a change up for a vote, so the pictures a pasted link shows
+  // can be shot on both copies. Obviously fake, staging only.
+  stagingSeed('seedStagingLinkCard', async (pool, config) => seedStagingLinkCard(pool)),
   // #7693's shots: the Who can see & change it sheet with a change to who
   // decides up for a vote, so reopening it shows that change instead of
   // "Nothing changed yet". The shots' member fixture (usernode-capture) made
@@ -2768,6 +2772,93 @@ async function seedStagingCollabOnlyVote(pool) {
   } finally { tx.release(); }
 }
 
+
+// The link cards' shots (src/services/link-picture.js): the pictures a pasted
+// Homeroom link shows. A fresh copy's public projects have no icon file and
+// no card picture, so this seeds one that has both, and a change of it up
+// for a vote, at fixed addresses on both copies:
+// /api/public/apps/staging-demo-link-card/cover.png (the project's) and
+// /api/public/apps/staging-demo-link-card/changes/9074110/picture.png (the
+// change's). The pictures are drawn here from shapes, obviously fake; the
+// author is a fake person. Nothing here is a signal the code reads to decide
+// anything. Idempotent by slug and id; strictly a no-op outside staging.
+const LINK_CARD_ICON_ID = 'a11ca2d0000000000000000000000001';
+const LINK_CARD_PICTURE_ID = 'a11ca2d0000000000000000000000002';
+const LINK_CARD_CHANGE_ID = 9074110;
+function linkCardArt() {
+  const leaf = (cx, cy, rx, ry, a, fill) => `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" transform="rotate(${a} ${cx} ${cy})" fill="${fill}"/>`;
+  const pot = (x, w, top, h, fill) => `<path d="M${x} ${top} H${x + w} L${x + w - w * 0.13} ${top + h} H${x + w * 0.13} Z" fill="${fill}"/>`
+    + `<rect x="${x - 10}" y="${top - 26}" width="${w + 20}" height="34" rx="10" fill="${fill}"/>`;
+  const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'
+    + '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f0da"/><stop offset="1" stop-color="#d4e4bd"/></linearGradient></defs>'
+    + '<rect width="1024" height="1024" fill="url(#g)"/><circle cx="810" cy="210" r="96" fill="#ffe28c"/>'
+    + '<rect x="96" y="742" width="832" height="30" rx="15" fill="#8a6a4a"/>'
+    + leaf(260, 470, 46, 120, -25, '#5b7553') + leaf(330, 440, 46, 130, 20, '#6f8f5f') + leaf(295, 520, 40, 100, 0, '#4f6b47')
+    + pot(190, 200, 560, 182, '#c0532f')
+    + leaf(512, 330, 60, 190, 0, '#4f6b47') + leaf(450, 420, 44, 130, -35, '#6f8f5f') + leaf(580, 410, 44, 130, 35, '#5b7553')
+    + pot(412, 200, 560, 182, '#b08344')
+    + leaf(730, 500, 70, 70, 0, '#6fb3a8') + leaf(790, 470, 60, 60, 0, '#5b9c92') + leaf(760, 420, 55, 55, 0, '#6fb3a8')
+    + pot(634, 200, 560, 182, '#4a6fa5')
+    + '</svg>';
+  const icon = '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">'
+    + '<rect width="256" height="256" rx="56" fill="#5b7553"/>'
+    + leaf(108, 118, 34, 70, -30, '#ffffff') + leaf(152, 112, 30, 62, 30, '#e6f0dc')
+    + '<path d="M128 150 V206" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/></svg>';
+  return { picture, icon };
+}
+
+async function seedStagingLinkCard(pool) {
+  if (process.env.USERNODE_ENV !== 'staging') return undefined;
+  const sharp = require('sharp');
+  const art = linkCardArt();
+  const icon = await sharp(Buffer.from(art.icon)).png().toBuffer();
+  const picture = await sharp(Buffer.from(art.picture)).png().toBuffer();
+  const tx = await pool.connect();
+  try {
+    await tx.query('BEGIN');
+    const author = (await tx.query(
+      `INSERT INTO users (username, password, has_platform_access)
+       VALUES ('staging-demo-link-card-author', 'staging-demo-not-a-login', TRUE)
+       ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
+       RETURNING id`)).rows[0];
+    await tx.query(
+      `INSERT INTO apps (name, slug, status, created_by, view_visibility, collab_visibility, icon_color)
+       SELECT 'Staging demo: Plant swap', 'staging-demo-link-card', 'running', $1, 'public', 'public', '#5b7553'
+        WHERE NOT EXISTS (SELECT 1 FROM apps WHERE slug = 'staging-demo-link-card')`, [author.id]);
+    const app = (await tx.query("SELECT id FROM apps WHERE slug = 'staging-demo-link-card'")).rows[0];
+    if (!app) { await tx.query('ROLLBACK'); return seedSkipped('no project'); }
+    await tx.query(
+      `INSERT INTO app_icons (id, app_id, content_type, data, sha256)
+       VALUES ($1, $2, 'image/png', $3, $4)
+       ON CONFLICT DO NOTHING`,
+      [LINK_CARD_ICON_ID, app.id, icon, crypto.createHash('sha256').update(icon).digest('hex')]);
+    await tx.query(
+      'UPDATE apps SET icon_image_id = $2 WHERE id = $1 AND icon_image_id IS NULL', [app.id, LINK_CARD_ICON_ID]);
+    await tx.query(
+      `INSERT INTO app_illustrations (app_id, id, content_type, data)
+       VALUES ($1, $2, 'image/png', $3)
+       ON CONFLICT DO NOTHING`, [app.id, LINK_CARD_PICTURE_ID, picture]);
+    await tx.query(
+      'UPDATE apps SET featured_illustration = $2::jsonb WHERE id = $1 AND featured_illustration IS NULL',
+      [app.id, JSON.stringify({ url: `/app-illustrations/${LINK_CARD_PICTURE_ID}`, darkUrl: null, zoom: 1, x: 0, y: 0 })]);
+    await tx.query(
+      `INSERT INTO chat_sessions (id, app_id, user_id, branch_name, session_title, pr_number, pr_title,
+                                  linked_issues, status, shared_at, promoted_at, check_state,
+                                  integration_merges_clean, pr_summary_md)
+       SELECT $1::int, $2, $3, 'staging-fixture/link-card-vote', 'Staging demo: show swaps near you first',
+              97411, 'Staging demo: show swaps near you first', '{}'::int[], 'promoted', NOW(), NOW(),
+              'passing', TRUE,
+              'Obviously fake: a change up for a vote on a demo project, for the pictures a pasted link shows.'
+        WHERE NOT EXISTS (SELECT 1 FROM chat_sessions WHERE id = $1::int)`,
+      [LINK_CARD_CHANGE_ID, app.id, author.id]);
+    await tx.query('COMMIT');
+  } catch (err) {
+    await tx.query('ROLLBACK').catch(() => {});
+    log.warn('db', 'Staging link card seed failed', { message: err.message });
+    return seedSkipped(`failed: ${err.message}`);
+  } finally { tx.release(); }
+  return undefined;
+}
 
 // #6990's shots: the Votes card a vote to close draws had no staging state
 // to show — a fresh copy has no request with an open close vote. This seeds

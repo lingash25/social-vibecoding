@@ -353,8 +353,10 @@ test('a provisional handle: private groups see it, public places ask for a usern
 
   // The shell asks before a public app, and on a refused public join.
   const app = read('public/js/app.js');
-  assert.match(app, /if \(App\.user\?\.usernameProvisional && !opts\?\.usernameChecked\) \{\s+return App\._navigateAfterUsername\(slug, tab, ref, subTab\);/);
-  assert.match(app, /if \(!\(await App\._usernameBeforePublic\(slug\)\)\) \{[\s\S]{0,200}return App\.navigateToApp\(slug, tab, ref, subTab, \{ usernameChecked: true \}\);/);
+  // The navigation's own options ride through the ask (#7881: a Suggest
+  // link's page and menu, tests/app-launch.test.js).
+  assert.match(app, /if \(App\.user\?\.usernameProvisional && !opts\?\.usernameChecked\) \{\s+return App\._navigateAfterUsername\(slug, tab, ref, subTab, opts\);/);
+  assert.match(app, /if \(!\(await App\._usernameBeforePublic\(slug\)\)\) \{[\s\S]{0,200}return App\.navigateToApp\(slug, tab, ref, subTab, \{ \.\.\.\(opts \|\| \{\}\), usernameChecked: true \}\);/);
   assert.match(app, /if \(audience !== 'open'\) return true;\s+return !!\(await window\.UsernameFirstRun\?\.askForPublic\?\.\(\)\);/);
   assert.match(app, /await window\.UsernameFirstRun\.publicRetry\(redeem\)/);
   assert.match(read('frontend/src/features/home/home.js'), /const res = desired && retry \? await retry\(write\) : await write\(\);/);

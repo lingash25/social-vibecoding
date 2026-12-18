@@ -288,6 +288,12 @@ const App = {
     // …and the Workshop view the tab returns to (#2776), which names the
     // previous account's app and card in the same way.
     App._forgetWorkshopView();
+    // …and a one-shot Suggest link this account was holding (#7881,
+    // _bindDoLink): it must not open for the next account on this tab. One
+    // held signed out, for the sign-in it is waiting through, stays, and so
+    // does one under a session whose token merely changed (_syncViewer says
+    // whose that turns out to be).
+    if (!keepUnsent && App._rawDoLink()?.user != null) App._dropDoLink();
     // …and Discover's recent searches (#6197): what this account looked for,
     // which the next account on this device must not be offered. Unlike unsent
     // messages they carry no owner to check, and a changed session token is not
@@ -5312,6 +5318,12 @@ const App = {
       App._healWorkshopAddress?.();
       const rawHash = location.hash.replace('#', '');
       const pathRoute = App._appRouteFromPath(location.pathname);
+      // #7881: a one-shot link's `?do=` comes off the address here, with the
+      // `path` beside it: on every pass, signed in or not, whatever route
+      // this is, and before anything below writes the address (every write
+      // goes through _routeSearch, which drops `path`). A Suggest link is
+      // held for the signed-in pass that opens its app (_holdDoLink).
+      App._holdDoLink(rawHash ? rawHash.split('?')[0] : pathRoute);
       // The first route of a page load that names a place came from an
       // address: a link from outside, a bookmark or a typed URL (#3369).
       if (!App._navAddressChecked) {
@@ -5521,6 +5533,14 @@ const App = {
           && window.UsernodeReact?.sidePanelEmbed?.forward?.(hash)) {
         return;
       }
+
+      // #7881: the Suggest link held above, or since before a sign-in, is
+      // taken by the first pass that routes signed in, whatever it routes
+      // to: that link's app, below, uses it, and anywhere else it is spent
+      // on nothing, so it never opens a menu later by surprise. Not by a
+      // visitor's pass (a public profile's reaches here too), which leaves
+      // it held, and not by the side panel's document, which runs no app.
+      const doLink = App.user && !App.embeddedPanel ? App._takeHeldDoLink() : null;
 
       if (!hash) {
         App.setChromeless(false);
@@ -6132,6 +6152,20 @@ const App = {
         if (App._inAdmin) App._exitAdminConsole();
         if (App._inSettings) App._exitSettings();
             App.setChromeless(chromeless);
+        // #7881: a Suggest link's menu is not owed on the /full route, with
+        // the header (an installed app keeps it, above) or without, and
+        // leaving the route again does not bring it back.
+        if (fullRoute && typeof AppView !== 'undefined') AppView._dropSuggestLink?.();
+        // #7881: the Suggest link (/?do=suggest&path=<inner path>#app/<slug>)
+        // opens the app on that page of its own, under the header: the App
+        // tab of the app it named, never the chromeless route. It goes to
+        // the navigation below, which starts the app on that page and owes
+        // it the menu (AppView._startSuggestLink); the address never carries
+        // it, and neither does the chromeless route's stash below. Only as
+        // the app is opened: one already on screen stays where the person
+        // has it.
+        const suggestLink = !!doLink && doLink.slug === slug && tab === 'app'
+          && !fullRoute && App.currentApp !== slug;
         // Stash the validated inner path where renderAppTab / the token
         // refresh read it. Set on EVERY pass (null when absent) so
         // leaving chromeless — e.g. via the pill — clears it without a
@@ -6161,7 +6195,8 @@ const App = {
           try { history.replaceState(null, '', canonicalAppUrl); } catch (_) {}
         }
         if (App.currentApp !== slug) {
-          App.navigateToApp(slug, tab, ref, subTab);
+          App.navigateToApp(slug, tab, ref, subTab,
+            suggestLink ? { suggest: { innerPath: doLink.innerPath } } : undefined);
           // navigateToApp's synchronous prefix runs AppView.close() when
           // jumping app-to-app, which clears pendingInnerPath — re-stash
           // after the call (renderAppTab only runs once the awaited
@@ -6209,6 +6244,135 @@ const App = {
         setTimeout(() => AppView.restorePreviewFromAddress(), 0);
       }
     }
+  },
+
+  // #7881: a one-shot link's action, `?do=<action>` in the platform's own
+  // query. There is one: /?do=suggest&path=<inner path>#app/<slug> opens the
+  // app on that page of its own with the app's menu up, so "Suggest an
+  // improvement" is the person's next tap (AppView._openSuggestFromLink).
+  // The link only OPENS things: nothing here or behind it sends, files,
+  // votes, uploads or captures anything.
+  //
+  // READ ONCE, AT THE FIRST ROUTE PASS THAT SEES IT, signed in or not: `do`
+  // and the `path` beside it are taken off the address in place, before the
+  // route does anything else. So no history entry keeps them, and a reload,
+  // Back or a later address write (_routeSearch keeps the query) never
+  // repeats the link. Every other parameter stays byte for byte, as
+  // _routeSearch keeps them. `do` is an allowlist of one value: any other is
+  // taken off and ignored. `path` goes with it on every route but the
+  // chromeless one, where it is that route's own (#743) and is left to it.
+  // If the address cannot be rewritten, the link is not acted on.
+  //
+  // HELD UNTIL THE APP IS OPENED SIGNED IN. The address cannot carry the
+  // link that far: _rootUrl and _appUrl drop `path` on every write, the
+  // sign-in remembers a fragment link as its fragment alone
+  // (_deepLinkTarget, AuthScreens.deepLinkUrl), and the landing rewrites the
+  // address as its sheet closes. So a Suggest link on an app's App tab is
+  // held as `{ slug, innerPath, at }`: the app it named, its inner path
+  // through _validateInnerPath (null: the app's root), and when. In this
+  // document and in sessionStorage, which a reload onto the live build
+  // (_moveToLiveShell) and a provider's round trip in the same tab both keep.
+  // The first pass that routes signed in takes it (_takeHeldDoLink), once;
+  // one nobody takes lapses after DO_LINK_TTL_MS, and one an account has
+  // seen goes with that account's session (_bindDoLink).
+  DO_LINK_KEY: 'usernode:do-link',
+  DO_LINK_TTL_MS: 30 * 60 * 1000,
+  _doLink: null,
+
+  _holdDoLink(route) {
+    let params;
+    try { params = new URLSearchParams(location.search); } catch (_) { return; }
+    if (!params.has('do')) return;
+    const parts = String(route || '').split('/');
+    const app = parts[0] === 'app' && !!parts[1];
+    // On the chromeless route `path` is that route's own (#743) and stays.
+    const gone = app && parts[2] === 'full' ? ['do'] : ['do', 'path'];
+    const kept = String(location.search || '').replace(/^\?/, '').split('&').filter((part) => {
+      const key = part.split('=', 1)[0].replace(/\+/g, ' ');
+      try { return !gone.includes(decodeURIComponent(key)); } catch (_) { return true; }
+    });
+    try {
+      history.replaceState(history.state, '',
+        `${location.pathname}${kept.length ? `?${kept.join('&')}` : ''}${location.hash}`);
+    } catch (_) {
+      // Still on the address, so a reload would read it again: it is not
+      // acted on at all, and neither is a link held from before it.
+      App._dropDoLink();
+      return;
+    }
+    // The newest link is the one held: an older one goes whatever this is.
+    App._dropDoLink();
+    if (params.get('do') !== 'suggest' || App.embeddedPanel) return;
+    if (!app || (parts[2] || 'app') !== 'app') return;
+    // With `?report=app` beside it, the address is a report link (#5116,
+    // AppView._openReportFromLink): one surface per link.
+    if (params.get('report') === 'app') return;
+    const held = {
+      slug: parts[1],
+      innerPath: App._validateInnerPath(params.get('path') || ''),
+      at: Date.now(),
+      user: App.user ? String(App.user.id) : null,
+    };
+    App._keepDoLink(held);
+  },
+
+  _keepDoLink(held) {
+    App._doLink = held;
+    try { sessionStorage.setItem(App.DO_LINK_KEY, JSON.stringify(held)); } catch (_) { /* this document only */ }
+  },
+
+  _rawDoLink() {
+    let held = App._doLink;
+    if (!held) {
+      try { held = JSON.parse(sessionStorage.getItem(App.DO_LINK_KEY) || 'null'); } catch (_) { held = null; }
+    }
+    return held && typeof held === 'object' ? held : null;
+  },
+
+  // WHOSE IT IS. A link held signed out waits for the sign-in it was opened
+  // before, and the first account this tab is signed in as takes it for its
+  // own (`user`). From then it goes with that account: another account
+  // signed in here drops it, and so does that one's session ending, which
+  // is _dropCachedSession's to say (a sign-out, or the server's "no"). A
+  // pass with nobody signed in drops nothing: a boot the server did not
+  // answer shows the signed-out screen first and may still recover the same
+  // account, and until then the link is unreadable (_heldDoLink). Asked
+  // wherever App.user is assigned (_syncViewer).
+  _bindDoLink() {
+    const held = App._rawDoLink();
+    if (!held) return;
+    const viewer = App.user ? String(App.user.id) : null;
+    if (held.user == null) {
+      if (viewer) App._keepDoLink({ ...held, user: viewer });
+      return;
+    }
+    if (viewer && String(held.user) !== viewer) App._dropDoLink();
+  },
+
+  // The link held, or null: read back through the same checks it was held
+  // with, since sessionStorage is anybody's on this origin to write.
+  _heldDoLink() {
+    const held = App._rawDoLink();
+    if (!held || typeof held.slug !== 'string' || !held.slug) return null;
+    const age = Date.now() - Number(held.at);
+    if (!(age >= 0 && age < App.DO_LINK_TTL_MS)) return null;
+    // An account's own (_bindDoLink) is nobody else's to read.
+    if (held.user != null && String(held.user) !== (App.user ? String(App.user.id) : null)) return null;
+    return {
+      slug: held.slug,
+      innerPath: typeof held.innerPath === 'string' ? App._validateInnerPath(held.innerPath) : null,
+    };
+  },
+
+  _dropDoLink() {
+    App._doLink = null;
+    try { sessionStorage.removeItem(App.DO_LINK_KEY); } catch (_) { /* nothing was kept there */ }
+  },
+
+  _takeHeldDoLink() {
+    const held = App._heldDoLink();
+    App._dropDoLink();
+    return held;
   },
 
   // Client-side mirror of testing-notes.validatePath (see
@@ -6304,6 +6468,9 @@ const App = {
     const enable = !!on;
     if (App.chromeless === enable) return;
     App.chromeless = enable;
+    // #7881: no header there for a Suggest link's menu to hang from, and
+    // leaving it again does not bring the menu back.
+    if (enable && typeof AppView !== 'undefined') AppView._dropSuggestLink?.();
     App.Visibility.publish('platform-header', !enable);
     App.Visibility.publish('chromeless-pill', enable);
     // The tab bar goes with the header, but through _syncPlatformTabs rather
@@ -6998,6 +7165,9 @@ const App = {
   // than on the next load. All of those run after hydration: the tab's first
   // render is the prerender's "Me", and the name arrives as an update.
   _syncViewer() {
+    // #7881: a held Suggest link is the first account's to see it, and no
+    // other's.
+    App._bindDoLink();
     window.UsernodeReact?.nav?.setViewer?.(App.user?.username || null);
     // A private member's mark menu and Home differ (features/nav/nav-store.js).
     window.UsernodeReact?.nav?.setPrivateMember?.(!!App.user?.privateMember);
@@ -8976,13 +9146,13 @@ const App = {
   // navigateToApp for a provisional handle: the ask first, then the same
   // navigation, marked as asked. Its own function so navigateToApp reads
   // everything it reads synchronously (the tab press) before any await.
-  async _navigateAfterUsername(slug, tab, ref, subTab) {
+  async _navigateAfterUsername(slug, tab, ref, subTab, opts) {
     if (!(await App._usernameBeforePublic(slug))) {
       // "Not now": stay out. An address that already names the app goes Home.
       if (location.hash.startsWith(`#app/${slug}`)) App.navigateHome?.();
       return false;
     }
-    return App.navigateToApp(slug, tab, ref, subTab, { usernameChecked: true });
+    return App.navigateToApp(slug, tab, ref, subTab, { ...(opts || {}), usernameChecked: true });
   },
 
   async navigateToApp(slug, tab, ref, subTab, opts) {
@@ -8992,7 +9162,7 @@ const App = {
     // An item's page is its project's Workshop, with it open (_openTopicInProject).
     if (App._openTopicInProject(slug, tab, ref, subTab)) return false;
     if (App.user?.usernameProvisional && !opts?.usernameChecked) {
-      return App._navigateAfterUsername(slug, tab, ref, subTab);
+      return App._navigateAfterUsername(slug, tab, ref, subTab, opts);
     }
     const generation = ++App._appNavigationGeneration;
     // Clean up whatever app we had mounted. This is a no-op on the first
@@ -9008,6 +9178,12 @@ const App = {
     if (App.currentApp && App.currentApp !== slug) {
       AppView.close();
     }
+    // #7881: a one-shot Suggest link (`opts.suggest`, from the router) starts
+    // with this navigation and belongs to it alone. Here, after the close()
+    // above (which drops the last app's) and before the launch below, whose
+    // first frame is built on the link's page. Every other navigation ends
+    // an earlier link's menu.
+    AppView._startSuggestLink?.(slug, opts?.suggest, generation);
     App.currentApp = slug;
     // Clear the previous app's actions while this destination is loading.
     // Its own metadata will publish them again below when confirmed.
@@ -9216,6 +9392,8 @@ const App = {
       await load.promise;
     } finally {
       if (App._appLoad === load) App._appLoad = null;
+      // #7881: an open that did not confirm the app owes a link nothing.
+      AppView._settleSuggestLink?.(generation);
     }
 
     // The user can navigate away (back to home, into a different app,
@@ -9822,6 +10000,9 @@ const App = {
     }
     // #621: the Dev mode is visible to non-collaborators too, read-only
     // (see AppView.readOnly).
+    // #7881: off the App tab, a Suggest link's menu is not owed any more,
+    // coming back included.
+    if (tab !== 'app') AppView._dropSuggestLink?.();
     App.currentTab = tab;
     App.currentSubTab = tab === 'dev' ? (subTab || 'forum') : null;
     if (tab !== 'app') AppView._stopStatusPolling?.();

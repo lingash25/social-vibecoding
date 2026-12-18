@@ -1191,3 +1191,471 @@ test('the landing viewer still reveals on error — its cover has no failed stat
   clock.advance(AppView.LAUNCH_FADE_MS + 40);
   assert.equal(cover.isConnected, false);
 });
+
+// ── 8. The Suggest link (#7881), through the router and the launch together ──
+//
+// /?do=suggest&path=<inner path>#app/<slug> opens the app on that page of its
+// own and then its menu (tests/suggest-link.test.js has the address, the
+// sign-in and the menu itself). Everything here runs the real public/js/app.js
+// and the real public/js/app-view.js in one context, as the shell loads them:
+// the router's pass, App.navigateToApp, AppView.close / beginLaunch / open /
+// renderAppTab and App.switchTab are the shell's own, in the shell's order.
+// Only the address bar, the clock, fetch and the menu are stand-ins.
+
+const APP_SRC = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+
+const OTHER = { slug: 'other', name: 'Other', status: 'running', url: 'https://other.apps.example', icon_emoji: '🧪' };
+
+function makeShell({
+  search = '', hash = '', pathname = '/', apps = [RUNNING, OTHER], reduceMotion = false,
+  // Per-slug answers: `detail` the app's own record (false: the server will
+  // not confirm it), `token` its mint.
+  detail = {}, token = () => 'tok-1', user = { id: 7, username: 'evan', hasPlatformAccess: true },
+  replaceThrows = 0, holdDetail = false,
+} = {}) {
+  const origin = 'https://platform.example';
+  const location = { origin, pathname, search, hash };
+  const applyUrl = (value) => {
+    const next = new URL(value, `${origin}${location.pathname}${location.search}${location.hash}`);
+    location.pathname = next.pathname;
+    location.search = next.search;
+    location.hash = next.hash;
+  };
+  Object.defineProperty(location, 'href', {
+    get() { return `${origin}${location.pathname}${location.search}${location.hash}`; },
+    set(value) { applyUrl(value); },
+  });
+  const writes = [];
+  let refused = 0;
+  const history = {
+    state: null,
+    pushState(state, _t, value) { writes.push(['push', value]); history.state = state; applyUrl(value); },
+    replaceState(state, _t, value) {
+      // The browser refusing a write (Safari's limit on them): the first
+      // `replaceThrows` writes fail, as a burst does, and later ones go through.
+      if (refused < replaceThrows) { refused += 1; throw new Error('SecurityError'); }
+      writes.push(['replace', value]); history.state = state; applyUrl(value);
+    },
+  };
+  const opened = [];
+  const intervals = [];
+  // `holdDetail`: the app's own record does not answer until release().
+  const gate = { promise: null, release() {} };
+  if (holdDetail) gate.promise = new Promise((resolve) => { gate.release = resolve; });
+  const byApp = Object.fromEntries(apps.map((a) => [a.slug, a]));
+  const h = makeAppView({
+    apps,
+    reduceMotion,
+    fetchImpl: async (url) => {
+      if (url.startsWith('/api/iframe-token')) {
+        const slug = new URLSearchParams(url.split('?')[1] || '').get('app') || '';
+        return { ok: true, status: 200, json: async () => ({ token: token(slug) }) };
+      }
+      const m = /^\/api\/apps\/([^/?]+)/.exec(url);
+      const slug = m ? decodeURIComponent(m[1]) : '';
+      const own = Object.prototype.hasOwnProperty.call(detail, slug) ? detail[slug] : byApp[slug];
+      if (gate.promise) await gate.promise;
+      if (!own) return { ok: false, status: 404, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ app: { ...own } }) };
+    },
+    globals: {
+      location, history,
+      navigator: {},
+      setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+      PlatformUI: { transition(fn, opts) { fn(); if (opts && opts.after) opts.after(); }, pullToRefresh() {}, detachScreenFx() {} },
+      AppContext: { openFromLink: (slug) => opened.push(slug) },
+      // Left behind by close(): another suite's.
+      GroupChat: { disconnect() {} },
+    },
+  });
+  const { sandbox } = h;
+  // Home's own screen is another suite's: going there only has to be possible.
+  Object.assign(sandbox.Home, { load() {}, publishImproveTarget() {} });
+  sandbox.localStorage.removeItem = () => {};
+  legacyScript(APP_SRC, '\n;globalThis.__App = App;').runInContext(sandbox);
+  const App = sandbox.__App;
+  App.user = user;
+  // A write of #app-content replaces what was in it: the frame and its cover
+  // go, as in a browser (this file's DOM stub only ever adds ids).
+  const content = h.dom.els.get('app-content');
+  const html = Object.getOwnPropertyDescriptor(content, 'innerHTML');
+  Object.defineProperty(content, 'innerHTML', {
+    configurable: true,
+    get: html.get,
+    set(value) {
+      ['app-iframe', 'app-launch-cover', 'app-launch-cover-spinner', 'app-launch-cover-note']
+        .forEach((id) => h.dom.els.get(id)?.remove());
+      html.set.call(content, value);
+    },
+  });
+  // The project's Workshop is another suite's screen: here it only takes the
+  // content area, as its render does.
+  h.AppView.renderDevView = () => { content.innerHTML = '<div id="dev-view"></div>'; };
+  h.dom.document.removeEventListener = () => {};
+  const frame = () => h.dom.els.get('app-iframe');
+  // The router's pass, then everything the open behind it awaits.
+  const route = async (to) => {
+    if (to) Object.assign(location, { pathname: '/', search: '', hash: '' }, to);
+    App.restoreFromHash();
+    await settle();
+  };
+  return {
+    ...h, App, location, history, writes, opened, intervals, frame, route,
+    release: () => gate.release(),
+    address: () => `${location.pathname}${location.search}${location.hash}`,
+    // The app's document fires `load`, the cover fades and goes, the menu's moment passes.
+    load() {
+      frame().onload();
+      h.clock.advance(h.AppView.LAUNCH_FADE_MS + 40);
+    },
+    WAIT: h.AppView.SUGGEST_LINK_SETTLE_MS,
+  };
+}
+
+const settle = async () => { for (let i = 0; i < 10; i += 1) await flush(); };
+const LINK = { search: '?do=suggest&path=%2Fweek%2F3', hash: '#app/notes' };
+const pathOf = (src) => new URL(src).pathname;
+
+test('the link opens the app on its inner page, and its menu once that document has loaded and the cover is off', async () => {
+  const s = makeShell(LINK);
+  await s.route();
+
+  assert.equal(s.address(), '/app/notes', 'the ordinary app address');
+  assert.equal(s.App.currentApp, 'notes');
+  assert.equal(s.App.chromeless, false);
+  const iframe = s.frame();
+  assert.equal(pathOf(iframe.src), '/week/3', 'launched on the link\'s page');
+  assert.ok(s.dom.els.get('app-launch-cover'), 'behind the launch cover');
+  assert.equal(s.fetches.filter((u) => u.startsWith('/api/apps/notes')).length, 1);
+
+  s.clock.advance(1000);
+  assert.deepEqual(s.opened, [], 'nothing while it loads');
+  iframe.onload();
+  s.clock.advance(s.AppView.LAUNCH_FADE_MS);
+  assert.deepEqual(s.opened, [], 'nor while the cover fades');
+  s.clock.advance(40 + s.WAIT - 1);
+  assert.deepEqual(s.opened, []);
+  s.clock.advance(1);
+  assert.deepEqual(s.opened, ['notes'], 'the menu, for this app');
+  assert.equal(s.frame(), iframe, 'one frame, one document load');
+  assert.equal(pathOf(iframe.src), '/week/3');
+
+  // Once: a later load of that frame, or a later render, opens nothing.
+  iframe.onload();
+  s.AppView.renderAppTab();
+  s.clock.advance(60_000);
+  assert.deepEqual(s.opened, ['notes']);
+  assert.equal(s.AppView._suggest, null);
+});
+
+test('a frame that never loads gets no menu: not when the launch lifts its cover on a timer, not at the cap', async () => {
+  const s = makeShell(LINK);
+  await s.route();
+  s.clock.advance(s.AppView.LAUNCH_REVEAL_CAP_MS + s.AppView.LAUNCH_FADE_MS + 40);
+  assert.equal(s.dom.els.get('app-launch-cover'), undefined, 'the launch showed the frame anyway, as it does');
+  assert.ok(s.AppView._appFrame().showing('notes'), 'and the frame is "showing": it has a src');
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, [], 'shown is not loaded');
+
+  s.clock.advance(s.AppView.SUGGEST_LINK_CAP_MS);
+  assert.deepEqual(s.opened, []);
+  assert.equal(s.AppView._suggest, null, 'and past the cap the menu is not owed at all');
+  // A load that comes after it is an ordinary load.
+  s.frame().onload();
+  s.clock.advance(60_000);
+  assert.deepEqual(s.opened, []);
+
+  assert.ok(s.AppView.SUGGEST_LINK_CAP_MS > s.AppView.LAUNCH_READY_CAP_MS + s.AppView.LAUNCH_FADE_MS + 40 + s.WAIT,
+    'the cap outlasts the launch\'s own last rung, so a cover the launch lifts on a loaded frame is not given up on');
+});
+
+test('a frame mounted without a cover waits for its load too', async () => {
+  // No launcher record on this device, so nothing is launched eagerly.
+  const s = makeShell({ ...LINK, apps: [], detail: { notes: RUNNING } });
+  await s.route();
+  assert.equal(s.dom.els.get('app-launch-cover'), undefined);
+  assert.equal(pathOf(s.frame().src), '/week/3', 'the render builds it on the link\'s page');
+  s.clock.advance(2000);
+  assert.deepEqual(s.opened, [], 'mounted is not loaded');
+  s.frame().onload();
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, ['notes']);
+});
+
+test('a frame that loaded while the app\'s record was still out is not waited for again', async () => {
+  const s = makeShell({ ...LINK, holdDetail: true });
+  await s.route();
+  s.load();
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, [], 'loaded, but the app is not confirmed yet');
+  s.release();
+  await settle();
+  assert.deepEqual(s.opened, []);
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, ['notes']);
+});
+
+test('a frame the render replaces is waited for again: the load that counts is the document on screen', async () => {
+  let minted = 0;
+  const s = makeShell({ ...LINK, holdDetail: true, token: () => `tok-${minted += 1}` });
+  await s.route();
+  const launched = s.frame();
+  s.load();
+  // The token is minted again before the record lands, so the render's
+  // address is not the launch's and it mounts a frame of its own.
+  s.AppView._tokenFresh = null;
+  await s.AppView.refreshToken('notes');
+  s.release();
+  await settle();
+  assert.notEqual(s.frame(), launched);
+  assert.equal(pathOf(s.frame().src), '/week/3', 'still this open\'s first settled frame: on the link\'s page');
+  s.clock.advance(s.WAIT * 4);
+  assert.deepEqual(s.opened, [], 'the frame that loaded is gone');
+  s.frame().onload();
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, ['notes']);
+});
+
+test('the menu is owed to the navigation that asked: leaving it drops it for good, coming back included', async () => {
+  // The project's Workshop tab and back, before the app has loaded.
+  const tab = makeShell(LINK);
+  await tab.route();
+  await tab.App.switchTab('dev');
+  assert.equal(tab.App.currentTab, 'dev');
+  assert.equal(tab.frame(), undefined, 'the Workshop has the content area');
+  await tab.App.switchTab('app');
+  await settle();
+  assert.equal(tab.App.currentApp, 'notes');
+  assert.equal(tab.App.currentTab, 'app', 'back on the App tab of the same app');
+  assert.equal(tab.dom.els.get('app-launch-cover'), undefined);
+  tab.frame().onload();
+  assert.ok(tab.AppView._appFrame().showing('notes'), 'the app is up, loaded, with no cover: only the navigation is not the link\'s');
+  tab.clock.advance(60_000);
+  assert.deepEqual(tab.opened, []);
+
+  // The same app's chromeless route and back.
+  const full = makeShell(LINK);
+  await full.route();
+  await full.route({ pathname: '/app/notes/full' });
+  assert.equal(full.App.chromeless, true);
+  await full.route({ pathname: '/app/notes' });
+  assert.equal(full.App.chromeless, false);
+  assert.equal(full.App.currentTab, 'app');
+  full.load();
+  full.clock.advance(60_000);
+  assert.deepEqual(full.opened, []);
+
+  // …and that route in an installed app, which keeps the header there.
+  const installed = makeShell(LINK);
+  installed.sandbox.navigator.standalone = true;
+  assert.equal(installed.App._installedDisplay(), true);
+  await installed.route();
+  assert.notEqual(installed.AppView._suggest, null);
+  await installed.route({ pathname: '/app/notes/full' });
+  assert.equal(installed.App.chromeless, false, 'under the header still');
+  assert.equal(installed.App.currentApp, 'notes');
+  assert.equal(installed.AppView._suggest, null, 'the /full route owes no menu, with the header or without');
+  await installed.route({ pathname: '/app/notes' });
+  installed.load();
+  installed.clock.advance(60_000);
+  assert.deepEqual(installed.opened, []);
+
+  // Another navigation to the same app (a notification's, a tile's).
+  const again = makeShell(LINK);
+  await again.route();
+  await again.App.navigateToApp('notes');
+  await settle();
+  again.load();
+  again.clock.advance(60_000);
+  assert.deepEqual(again.opened, []);
+
+  // Home, and the app again from its tile.
+  const home = makeShell(LINK);
+  await home.route();
+  home.App.navigateHome();
+  assert.equal(home.AppView._suggest, null);
+  assert.equal(home.AppView._linkStart, null, 'close() drops the link\'s page with it');
+  await home.App.navigateToApp('notes');
+  await settle();
+  assert.equal(pathOf(home.frame().src), '/', 'an ordinary open, at the app\'s root');
+  home.load();
+  home.clock.advance(60_000);
+  assert.deepEqual(home.opened, []);
+
+  // In the moment before the menu, too.
+  const late = makeShell(LINK);
+  await late.route();
+  late.load();
+  late.clock.advance(late.WAIT - 1);
+  await late.App.switchTab('dev');
+  late.clock.advance(60_000);
+  assert.deepEqual(late.opened, []);
+});
+
+test('an open that fails owes nothing, and a later open of the same app is an ordinary one', async () => {
+  const detail = { notes: false };
+  const s = makeShell({ ...LINK, detail });
+  await s.route();
+  assert.equal(s.AppView.appData, null, 'the server would not confirm the app');
+  assert.equal(s.AppView._suggest, null, 'dropped as the open settled, not at the cap');
+  assert.equal(s.AppView._linkStart, null, 'and so is the page it would have started on');
+
+  // The app answers now (access given, a typo fixed): opened again.
+  detail.notes = RUNNING;
+  await s.App.navigateToApp('notes');
+  await settle();
+  assert.equal(pathOf(s.frame().src), '/', 'at its root');
+  s.load();
+  s.clock.advance(60_000);
+  assert.deepEqual(s.opened, [], 'with no menu');
+});
+
+test('an open that fails after the menu\'s cap drops the link\'s page too', async () => {
+  const detail = { notes: false };
+  const s = makeShell({ ...LINK, detail, holdDetail: true });
+  await s.route();
+  s.clock.advance(s.AppView.SUGGEST_LINK_CAP_MS);
+  assert.equal(s.AppView._suggest, null, 'the cap ended the menu');
+  assert.equal(s.AppView._linkStart.innerPath, '/week/3', 'the open is still out: the app still starts on the link\'s page');
+  s.release();
+  await settle();
+  assert.equal(s.AppView.appData, null, 'and then the server would not confirm the app');
+  assert.equal(s.AppView._linkStart, null, 'so the page goes, with no menu left to carry it');
+
+  // The app answers now, and is opened again.
+  detail.notes = RUNNING;
+  assert.equal(s.AppView._sendingInnerPath('notes'), null);
+  assert.equal(s.AppView._innerPath('notes'), null, 'no frame is built on the link\'s page from here on');
+  await s.App.navigateToApp('notes');
+  await settle();
+  assert.equal(pathOf(s.frame().src), '/', 'an ordinary open, at the app\'s root');
+  s.load();
+  s.clock.advance(60_000);
+  assert.deepEqual(s.opened, []);
+
+  // A page no open ever settled (it never answered) goes with the next navigation.
+  const hung = makeShell({ ...LINK, holdDetail: true });
+  await hung.route();
+  hung.clock.advance(hung.AppView.SUGGEST_LINK_CAP_MS);
+  assert.notEqual(hung.AppView._linkStart, null);
+  hung.AppView._startSuggestLink('notes', undefined, hung.App._appNavigationGeneration + 1);
+  assert.equal(hung.AppView._linkStart, null);
+});
+
+test('the link is for a signed-in viewer of an app that has an App tab', async () => {
+  const own = makeShell({ ...LINK, detail: { notes: { ...RUNNING, self_hosted: true } } });
+  await own.route();
+  assert.equal(own.AppView._suggest, null, 'Homeroom\'s own row');
+  assert.equal(own.AppView._linkStart, null);
+  own.clock.advance(60_000);
+  assert.deepEqual(own.opened, []);
+
+  // `?report=app` beside it: the address is a report link, and nothing of the
+  // Suggest link is started (tests/suggest-link.test.js has the address).
+  const report = makeShell({ search: '?report=app&do=suggest&path=%2Fweek%2F3', hash: '#app/notes' });
+  await report.route();
+  assert.equal(pathOf(report.frame().src), '/');
+  assert.equal(report.AppView._suggest, null);
+  assert.deepEqual(report.writes[0], ['replace', '/?report=app#app/notes'],
+    'the report link is left on the address for its own reader');
+  report.load();
+  report.clock.advance(60_000);
+  assert.deepEqual(report.opened, []);
+});
+
+test('an account asked for a username first (a phone sign-in) still gets the link once it has answered', async () => {
+  let asked = 0;
+  const s = makeShell({
+    ...LINK,
+    apps: [{ ...RUNNING, audience: 'open' }],
+    user: { id: 7, username: 'user-7', usernameProvisional: true, hasPlatformAccess: true },
+  });
+  s.sandbox.UsernameFirstRun = { askForPublic: async () => { asked += 1; return true; } };
+  await s.route();
+  assert.equal(asked, 1, 'the public app asks for a username before it opens');
+  assert.equal(pathOf(s.frame().src), '/week/3', 'then the navigation it interrupted runs, with the link');
+  s.load();
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, ['notes']);
+});
+
+test('the link\'s page is the first launch only: nothing navigates the frame there again', async () => {
+  let minted = 0;
+  const s = makeShell({ ...LINK, token: () => `tok-${minted += 1}` });
+  await s.route();
+  s.load();
+  const first = s.frame().src;
+  assert.equal(pathOf(first), '/week/3');
+  assert.deepEqual({ ...s.AppView._linkStart },
+    { slug: 'notes', innerPath: '/week/3', generation: s.App._appNavigationGeneration, ok: true, launched: true });
+  assert.equal(s.AppView._sendingInnerPath('notes'), null, 'the app is not being sent anywhere any more');
+  assert.equal(s.AppView.pendingInnerPath, null, 'and the chromeless route\'s stash never held it');
+  // What a later render and the token hand-over ask the frame about is still
+  // the document it is on, so a frame that survives them is known and kept.
+  assert.equal(pathOf(s.AppView.buildAppIframeSrc()), '/week/3');
+
+  // The 45-minute refresh, for an app that does not take the token through
+  // its bridge: the frame is pointed at the app's own start with the new one.
+  const tick = s.intervals.find((i) => i.ms === s.AppView.TOKEN_REFRESH_MS);
+  assert.ok(tick, 'the open armed the refresh');
+  s.AppView._tokenFresh = null;
+  await tick.fn();
+  const refreshed = new URL(s.frame().src);
+  assert.equal(refreshed.pathname, '/', 'the root, as for any app');
+  assert.notEqual(refreshed.searchParams.get('token'), new URL(first).searchParams.get('token'));
+  assert.equal(s.AppView._linkStart, null);
+  assert.equal(pathOf(s.AppView.buildAppIframeSrc()), '/');
+
+  // A frame mounted again by a later render (this harness's frame does not
+  // survive one) starts at the root too.
+  const r = makeShell(LINK);
+  await r.route();
+  r.load();
+  await r.App.switchTab('dev');
+  await r.App.switchTab('app');
+  await settle();
+  assert.equal(pathOf(r.frame().src), '/');
+  assert.equal(r.AppView._linkStart, null);
+
+  // …and so does a reload for a permission the person just granted.
+  const g = makeShell(LINK);
+  await g.route();
+  g.load();
+  await g.AppView._renavigateForPermissions('notes');
+  assert.equal(pathOf(g.frame().src), '/');
+});
+
+test('from another app with this one\'s token already warm, the first document asked for is the link\'s page', async () => {
+  const s = makeShell({ hash: '#app/other' });
+  await s.route();
+  s.load();
+  assert.equal(new URL(s.frame().src).origin, 'https://other.apps.example');
+
+  // Warm: the launch below sets the frame's src in the same tick as the route.
+  s.AppView._tokenFresh = { slug: 'notes', token: 'tok-warm', at: s.clock.now };
+  Object.assign(s.location, { pathname: '/', ...LINK });
+  s.App.restoreFromHash();
+  const iframe = s.frame();
+  assert.equal(new URL(iframe.src).origin, 'https://notes.apps.example', 'launched before the route pass returned');
+  assert.equal(pathOf(iframe.src), '/week/3',
+    'on the link\'s page: close() dropped the last app\'s state before the link was started, not after');
+  await settle();
+  assert.equal(s.frame(), iframe, 'and the render adopts that frame: the root is never loaded first');
+  assert.equal(pathOf(iframe.src), '/week/3');
+  s.load();
+  s.clock.advance(s.WAIT);
+  assert.deepEqual(s.opened, ['notes']);
+});
+
+test('an address that cannot be rewritten is not acted on', async () => {
+  const s = makeShell({ ...LINK, replaceThrows: 1 });
+  await s.route();
+  assert.match(s.location.search, /do=suggest/, 'the link is still on the address: a reload would read it again');
+  assert.equal(s.App._heldDoLink(), null, 'so it is not held');
+  assert.equal(s.App.currentApp, 'notes', 'the app opens as any app link does');
+  assert.equal(pathOf(s.frame().src), '/', 'at its root');
+  assert.equal(s.AppView._suggest, null);
+  s.load();
+  s.clock.advance(60_000);
+  assert.deepEqual(s.opened, []);
+});

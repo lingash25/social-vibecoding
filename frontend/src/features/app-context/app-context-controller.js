@@ -95,6 +95,26 @@ export const AppContext = Object.assign(
         openAt('invite');
       });
     },
+    /**
+     * Open the menu for a one-shot link, on the app it named (#7881: the
+     * Suggest link, public/js/app-view.js `_openSuggestFromLink`), so
+     * "Suggest an improvement" is the person's next tap.
+     *
+     * The link only opens the menu. It is marked `byLink`, and the sheet
+     * prepares nothing for its rows until the person presses something in it
+     * (./app-context-sheet.tsx). Nothing happens when that app is no longer
+     * the menu's subject, or when the menu is already up: then the person
+     * opened it, and it stays theirs.
+     *
+     * @param {string} slug
+     */
+    openFromLink(slug) {
+      const { target, slug: subject } = improveStore.get();
+      if (!slug || target !== 'app' || subject !== slug || AppContext.isOpen()) return;
+      appContextStore.set({ byLink: true });
+      AppContext.open();
+      if (!AppContext.isOpen()) appContextStore.set({ byLink: false });
+    },
     /** Back to the app's options. */
     showMenu() {
       appContextStore.set({ view: 'menu', back: 'menu' });
@@ -145,7 +165,7 @@ function openAt(view) {
 let wasOpen = appContextStore.get().open;
 appContextStore.subscribe(() => {
   const { open } = appContextStore.get();
-  if (wasOpen && !open) appContextStore.set({ view: 'menu', back: 'menu' });
+  if (wasOpen && !open) appContextStore.set({ view: 'menu', back: 'menu', byLink: false });
   wasOpen = open;
 });
 

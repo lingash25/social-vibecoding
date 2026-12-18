@@ -67,17 +67,17 @@ test('which projects a post may show, and what their frame carries', () => {
 });
 
 test('the player card: a frame around the embed page, with the cover as its still', () => {
-  const tags = preview.previewTags(OPEN, ORIGIN, { cover: true, player: true });
+  const tags = preview.previewTags(OPEN, ORIGIN, { player: true });
   assert.match(tags, /<meta name="twitter:card" content="player">/);
   assert.match(tags, /<meta name="twitter:player" content="https:\/\/app\.example\/embed\/open-game">/);
   assert.match(tags, /<meta name="twitter:player:width" content="480">\n<meta name="twitter:player:height" content="480">/);
-  assert.match(tags, /<meta name="twitter:image" content="https:\/\/app\.example\/api\/public\/apps\/open-game\/cover\.png">/);
-  assert.match(tags, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/apps\/open-game\/cover\.png">/, 'every other unfurler keeps its picture');
-  // X shows no player without a picture; nothing to play keeps today's card.
-  const bare = preview.previewTags({ ...OPEN, icon_emoji: null }, ORIGIN, { cover: false, player: true });
-  assert.match(bare, /<meta name="twitter:card" content="summary">/);
-  assert.doesNotMatch(bare, /twitter:player/);
-  const plain = preview.previewTags(OPEN, ORIGIN, { cover: true });
+  assert.match(tags, /<meta name="twitter:image" content="https:\/\/app\.example\/api\/public\/apps\/open-game\/cover\.jpg\?v=[0-9a-f]+">/);
+  assert.match(tags, /<meta property="og:image" content="https:\/\/app\.example\/api\/public\/apps\/open-game\/cover\.jpg\?v=[0-9a-f]+">/, 'every other unfurler keeps its picture');
+  // Every project has a drawn picture, so X always has its still: even one with no icon plays.
+  const bare = preview.previewTags({ ...OPEN, icon_emoji: null }, ORIGIN, { player: true });
+  assert.match(bare, /<meta name="twitter:card" content="player">/);
+  // Nothing to play keeps the large card.
+  const plain = preview.previewTags(OPEN, ORIGIN);
   assert.match(plain, /<meta name="twitter:card" content="summary_large_image">/);
   assert.doesNotMatch(plain, /twitter:player|twitter:image/);
   // The route asks the one rule, without signing anything for a crawler.
